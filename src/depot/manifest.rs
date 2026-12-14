@@ -350,15 +350,17 @@ impl DepotManifest {
 
 fn decrypt_name(name: &str, key: &DepotKey, scratch: &mut Vec<u8>) -> Result<String> {
     scratch.clear();
-    base64::engine::general_purpose::STANDARD
-        .decode_vec(name.as_bytes(), scratch)
-        .map_err(|e| Error::Corrupt(format!("failed to base64 decode filename: {e}")))?;
+    // Steam wraps long names across lines; .NET's FromBase64String skips the whitespace.
+    let decoded = if name.bytes().any(|b| b.is_ascii_whitespace()) {
+        let compact: Vec<u8> = name.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+        base64::engine::general_purpose::STANDARD.decode_vec(&compact, scratch)
+    } else {
+        base64::engine::general_purpose::STANDARD.decode_vec(name.as_bytes(), scratch)
+    };
+    decoded.map_err(|e| Error::Corrupt(format!("failed to base64 decode filename: {e}")))?;
     let plain = symmetric_decrypt_in_place(scratch, key)
         .map_err(|_| Error::Corrupt("failed to decrypt filename (wrong depot key?)".into()))?;
-    let mut len = plain.len();
-    if len > 0 && plain[len - 1] == 0 {
-        len -= 1;
-    }
+    let len = plain.iter().rposition(|&b| b != 0).map_or(0, |p| p + 1);
     let s = String::from_utf8_lossy(&plain[..len]);
     Ok(normalize_name(&s))
 }
