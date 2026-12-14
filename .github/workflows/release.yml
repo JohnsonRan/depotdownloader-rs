@@ -1,0 +1,201 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0). Leave empty for a dry-run build.'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            archive: tar.gz
+            bin: depotdownloader
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            archive: tar.gz
+            bin: depotdownloader
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+            bin: depotdownloader.exe
+          - target: aarch64-pc-windows-msvc
+            os: windows-11-arm
+            archive: zip
+            bin: depotdownloader.exe
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            bin: depotdownloader
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+            archive: tar.gz
+            bin: depotdownloader
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Ensure clang-cl for Windows ARM64
+        if: matrix.target == 'aarch64-pc-windows-msvc'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Get-Command clang-cl -ErrorAction SilentlyContinue)) {
+            $vsRoots = @("${env:ProgramFiles}\Microsoft Visual Studio", "${env:ProgramFiles(x86)}\Microsoft Visual Studio") |
+              Where-Object { $_ -and (Test-Path $_) }
+            $vsClang = $vsRoots | ForEach-Object {
+              Get-ChildItem -Path $_ -Filter clang-cl.exe -Recurse -ErrorAction SilentlyContinue
+            } | Select-Object -First 1
+            if (-not $vsClang) {
+              choco install llvm --no-progress -y
+              'C:\Program Files\LLVM\bin' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
+          }
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Smoke test (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: ./target/${{ matrix.target }}/release/${{ matrix.bin }} --version
+
+      - name: Smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '& ".\target\${{ matrix.target }}\release\${{ matrix.bin }}" --version'
+
+      - name: Package (tar.gz)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          COMMIT_SHA: ${{ github.sha }}
+          TARGET: ${{ matrix.target }}
+          BIN_NAME: ${{ matrix.bin }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_TAG" ]; then
+            VERSION="$INPUT_TAG"
+          elif [ "$REF_TYPE" = "tag" ]; then
+            VERSION="$REF_NAME"
+          else
+            VERSION="dev-${COMMIT_SHA:0:7}"
+          fi
+          STAGE="depotdownloader-${VERSION}-${TARGET}"
+          mkdir -p "dist/${STAGE}"
+          cp "target/${TARGET}/release/${BIN_NAME}" "dist/${STAGE}/${BIN_NAME}"
+          chmod +x "dist/${STAGE}/${BIN_NAME}"
+          cp LICENSE README.md "dist/${STAGE}/"
+          tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+          rm -rf "dist/${STAGE}"
+
+      - name: Package (zip)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          COMMIT_SHA: ${{ github.sha }}
+          TARGET: ${{ matrix.target }}
+          BIN_NAME: ${{ matrix.bin }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:INPUT_TAG) {
+            $version = $env:INPUT_TAG
+          } elseif ($env:REF_TYPE -eq 'tag') {
+            $version = $env:REF_NAME
+          } else {
+            $version = 'dev-' + $env:COMMIT_SHA.Substring(0, 7)
+          }
+          $stage = "depotdownloader-$version-$($env:TARGET)"
+          $stageDir = Join-Path 'dist' $stage
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          Copy-Item "target\$($env:TARGET)\release\$($env:BIN_NAME)" (Join-Path $stageDir $env:BIN_NAME)
+          Copy-Item 'LICENSE', 'README.md' $stageDir
+          Compress-Archive -Path $stageDir -DestinationPath "dist\$stage.zip" -Force
+          Remove-Item -Recurse -Force $stageDir
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/depotdownloader-*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum *.tar.gz *.zip | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: checksums
+          path: dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          PRERELEASE_ARGS=()
+          if [[ "$TAG" == *-* ]]; then
+            PRERELEASE_ARGS+=(--prerelease)
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            TARGET_ARGS=()
+            if [ "$REF_TYPE" != "tag" ]; then
+              TARGET_ARGS+=(--target "$COMMIT_SHA")
+            fi
+            gh release create "$TAG" dist/* \
+              --title "$TAG" \
+              --generate-notes \
+              "${PRERELEASE_ARGS[@]}" \
+              "${TARGET_ARGS[@]}"
+          fi
