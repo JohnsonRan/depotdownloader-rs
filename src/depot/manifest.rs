@@ -372,7 +372,8 @@ pub fn cmp_ignore_ascii_case(a: &str, b: &str) -> std::cmp::Ordering {
     a.cmp(b)
 }
 
-/// Format a unix timestamp as `YYYY-MM-DD HH:MM:SS` (UTC).
+/// Format a unix timestamp (UTC) the way .NET prints a `DateTime` under the invariant
+/// culture, which DepotDownloader uses: `MM/dd/yyyy HH:mm:ss`.
 pub fn format_unix_time(ts: u32) -> String {
     let secs = ts as i64;
     let days = secs.div_euclid(86_400);
@@ -389,10 +390,10 @@ pub fn format_unix_time(ts: u32) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
     format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-        y,
+        "{:02}/{:02}/{:04} {:02}:{:02}:{:02}",
         m,
         d,
+        y,
         rem / 3600,
         (rem % 3600) / 60,
         rem % 60
@@ -444,7 +445,7 @@ mod tests {
 
     #[test]
     fn time_format() {
-        assert_eq!(format_unix_time(0), "1970-01-01 00:00:00");
-        assert_eq!(format_unix_time(1_700_000_000), "2023-11-14 22:13:20");
+        assert_eq!(format_unix_time(0), "01/01/1970 00:00:00");
+        assert_eq!(format_unix_time(1_700_000_000), "11/14/2023 22:13:20");
     }
 }

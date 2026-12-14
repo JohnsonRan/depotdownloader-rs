@@ -968,6 +968,10 @@ fn dump_manifest(depot: &DepotDownloadInfo, manifest: &DepotManifest) -> Result<
             native_name(&f.name)
         );
     }
+    // StreamWriter.WriteLine uses the platform newline.
+    if cfg!(windows) {
+        s = s.replace('\n', "\r\n");
+    }
     fs::write(&path, s)?;
     println!("Wrote {}", path.display());
     Ok(())
