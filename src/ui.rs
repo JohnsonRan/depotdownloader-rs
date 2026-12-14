@@ -29,8 +29,11 @@ pub fn read_password(prompt: &str) -> Result<String> {
         print!("{prompt}");
         let _ = std::io::stdout().flush();
         let mut line = String::new();
-        std::io::stdin().lock().read_line(&mut line)?;
+        let n = std::io::stdin().lock().read_line(&mut line)?;
         println!();
+        if n == 0 {
+            return Err(Error::other("stdin closed while waiting for password"));
+        }
         Ok(line.trim_end_matches(['\r', '\n']).to_string())
     }
 }

@@ -9,22 +9,44 @@ impl EResult {
     pub const INVALID: EResult = EResult(0);
     pub const OK: EResult = EResult(1);
     pub const FAIL: EResult = EResult(2);
+    pub const NO_CONNECTION: EResult = EResult(3);
     pub const INVALID_PASSWORD: EResult = EResult(5);
     pub const FILE_NOT_FOUND: EResult = EResult(9);
+    pub const BUSY: EResult = EResult(10);
     pub const ACCESS_DENIED: EResult = EResult(15);
+    pub const TIMEOUT: EResult = EResult(16);
     pub const SERVICE_UNAVAILABLE: EResult = EResult(20);
+    pub const PENDING: EResult = EResult(22);
     pub const REVOKED: EResult = EResult(26);
     pub const EXPIRED: EResult = EResult(27);
     pub const TRY_ANOTHER_CM: EResult = EResult(48);
+    pub const REMOTE_CALL_FAILED: EResult = EResult(55);
     pub const INVALID_SIGNATURE: EResult = EResult(121);
     pub const ACCOUNT_LOGON_DENIED: EResult = EResult(63);
     pub const INVALID_LOGIN_AUTH_CODE: EResult = EResult(65);
     pub const ACCOUNT_LOGIN_DENIED_NEED_TWO_FACTOR: EResult = EResult(85);
     pub const TWO_FACTOR_CODE_MISMATCH: EResult = EResult(88);
     pub const RATE_LIMIT_EXCEEDED: EResult = EResult(84);
+    pub const TRY_LATER: EResult = EResult(131);
 
     pub fn is_ok(self) -> bool {
         self == Self::OK
+    }
+
+    /// Whether `self` represents a temporary Steam failure worth retrying after backoff.
+    pub fn is_transient(self) -> bool {
+        matches!(
+            self,
+            Self::NO_CONNECTION
+                | Self::BUSY
+                | Self::TIMEOUT
+                | Self::SERVICE_UNAVAILABLE
+                | Self::PENDING
+                | Self::TRY_ANOTHER_CM
+                | Self::REMOTE_CALL_FAILED
+                | Self::RATE_LIMIT_EXCEEDED
+                | Self::TRY_LATER
+        )
     }
 
     pub fn name(self) -> Option<&'static str> {
@@ -183,5 +205,39 @@ impl fmt::Debug for EResult {
 impl From<i32> for EResult {
     fn from(v: i32) -> Self {
         EResult(v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_transient_eresults() {
+        for code in [
+            EResult::NO_CONNECTION,
+            EResult::BUSY,
+            EResult::TIMEOUT,
+            EResult::SERVICE_UNAVAILABLE,
+            EResult::PENDING,
+            EResult::TRY_ANOTHER_CM,
+            EResult::REMOTE_CALL_FAILED,
+            EResult::RATE_LIMIT_EXCEEDED,
+            EResult::TRY_LATER,
+        ] {
+            assert!(code.is_transient(), "expected {code} to be transient");
+        }
+
+        for code in [
+            EResult::OK,
+            EResult::FAIL,
+            EResult::ACCESS_DENIED,
+            EResult::INVALID_PASSWORD,
+            EResult::FILE_NOT_FOUND,
+            EResult::EXPIRED,
+            EResult::REVOKED,
+        ] {
+            assert!(!code.is_transient(), "expected {code} not to be transient");
+        }
     }
 }

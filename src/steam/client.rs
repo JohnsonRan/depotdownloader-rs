@@ -85,6 +85,27 @@ pub struct SteamClient {
     shutting_down: AtomicBool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TokenRejection {
+    Retain,
+    Remove,
+}
+
+fn classify_token_rejection(result: EResult) -> Option<TokenRejection> {
+    match result {
+        EResult::ACCESS_DENIED => Some(TokenRejection::Retain),
+        EResult::INVALID_PASSWORD
+        | EResult::INVALID_SIGNATURE
+        | EResult::EXPIRED
+        | EResult::REVOKED => Some(TokenRejection::Remove),
+        _ => None,
+    }
+}
+
+fn should_save_login_token(remember_password: bool, use_qr: bool) -> bool {
+    remember_password || use_qr
+}
+
 impl SteamClient {
     /// Connect, authenticate (prompting on the console when needed) and log on.
     pub async fn login(http: reqwest::Client, opts: LoginOptions, accounts: &mut AccountSettingsStore) -> Result<Arc<SteamClient>> {
@@ -156,14 +177,14 @@ impl SteamClient {
                         }
                         Err(e) => return Err(Error::other(format!("Failed to authenticate with Steam: {e}"))),
                     };
-                    if result.new_guard_data.is_some() && opts.use_qr {
+                    if opts.use_qr {
                         println!(
                             "Success! Next time you can login with -username {} -remember-password instead of -qr.",
                             result.account_name
                         );
                     }
                     accounts.set_guard_data(&result.account_name, result.new_guard_data.clone());
-                    if opts.remember_password {
+                    if should_save_login_token(opts.remember_password, opts.use_qr) {
                         accounts.set_login_token(&result.account_name, result.refresh_token.clone());
                     }
                     accounts.save();
@@ -201,20 +222,19 @@ impl SteamClient {
                 continue;
             }
 
-            let token_rejected = matches!(
-                result,
-                EResult::INVALID_PASSWORD
-                    | EResult::INVALID_SIGNATURE
-                    | EResult::ACCESS_DENIED
-                    | EResult::EXPIRED
-                    | EResult::REVOKED
-            );
-            if token_rejected && creds_from_store {
+            if creds_from_store && let Some(action) = classify_token_rejection(result) {
                 println!();
-                println!("Stored login token was rejected ({result}); falling back to password login.");
-                if let Some(user) = &opts.username {
-                    accounts.remove_login_token(user);
-                    accounts.save();
+                match action {
+                    TokenRejection::Remove => {
+                        println!("Stored login token was rejected ({result}); falling back to password login.");
+                        if let Some(user) = &opts.username {
+                            accounts.remove_login_token(user);
+                            accounts.save();
+                        }
+                    }
+                    TokenRejection::Retain => {
+                        println!("Stored login token was rejected ({result}); retaining saved token and falling back to password login.");
+                    }
                 }
                 creds = None;
                 creds_from_store = false;
@@ -303,13 +323,11 @@ impl SteamClient {
         let _ = tokio::time::timeout(timeout, notified).await;
     }
 
-    /// Log off and close the connection.
+    /// Close the connection without sending `LogOff`, because an explicit `LogOff`
+    /// can revoke refresh tokens saved for `-remember-password`.
     pub async fn disconnect(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
-        let conn = self.conn.read().clone();
-        let _ = conn.send(emsg::CLIENT_LOG_OFF, &CMsgClientLogOff::default());
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        conn.close();
+        self.conn.read().close();
     }
 
     /// Current connection, reconnecting and logging on again if it dropped.
@@ -597,7 +615,7 @@ impl SteamClient {
             .collect())
     }
 
-    pub async fn manifest_request_code(self: &Arc<Self>, depot_id: u32, app_id: u32, manifest_id: u64, branch: &str) -> Result<u64> {
+    pub async fn manifest_request_code(self: &Arc<Self>, depot_id: u32, app_id: u32, manifest_id: u64, branch: &str) -> Result<(EResult, u64)> {
         let branch = (!branch.eq_ignore_ascii_case("public")).then(|| branch.to_string());
         let (res, resp): (_, CContentServerDirectoryGetManifestRequestCodeResponse) = self
             .service(
@@ -614,7 +632,7 @@ impl SteamClient {
         if !res.is_ok() {
             tracing::debug!("GetManifestRequestCode returned {res}");
         }
-        Ok(resp.manifest_request_code())
+        Ok((res, resp.manifest_request_code()))
     }
 
     /// Returns (result, token, expiration unix time).
@@ -874,4 +892,32 @@ async fn parse_app_buffer(
     let mut raw = Vec::new();
     flate2::read::GzDecoder::new(&data[..]).read_to_end(&mut raw).ok()?;
     KeyValue::parse_text(&raw).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_rejection_retains_access_denied_and_removes_invalid_tokens() {
+        assert_eq!(classify_token_rejection(EResult::ACCESS_DENIED), Some(TokenRejection::Retain));
+        for code in [
+            EResult::INVALID_PASSWORD,
+            EResult::INVALID_SIGNATURE,
+            EResult::EXPIRED,
+            EResult::REVOKED,
+        ] {
+            assert_eq!(classify_token_rejection(code), Some(TokenRejection::Remove));
+        }
+        assert_eq!(classify_token_rejection(EResult::SERVICE_UNAVAILABLE), None);
+        assert_eq!(classify_token_rejection(EResult::TRY_ANOTHER_CM), None);
+    }
+
+    #[test]
+    fn qr_login_saves_token_without_remember_flag() {
+        assert!(should_save_login_token(false, true));
+        assert!(should_save_login_token(true, false));
+        assert!(should_save_login_token(true, true));
+        assert!(!should_save_login_token(false, false));
+    }
 }

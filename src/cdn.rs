@@ -28,8 +28,26 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const BODY_TIMEOUT: Duration = Duration::from_secs(60);
 const EWMA_ALPHA: f64 = 0.2;
 const REFERENCE_SIZE: f64 = 1024.0 * 1024.0;
-const MAX_ATTEMPTS: usize = 12;
+const MAX_ATTEMPTS: usize = 16;
 const LANCACHE_HOST: &str = "lancache.steamcontent.com";
+
+pub(crate) fn backoff_delay(attempt: usize, base: Duration, max: Duration) -> Duration {
+    if attempt == 0 {
+        return Duration::ZERO;
+    }
+    let shift = (attempt - 1).min(16) as u32;
+    let factor = 1u32 << shift;
+    base.saturating_mul(factor).min(max)
+}
+
+pub(crate) fn jittered_backoff(attempt: usize, base: Duration, max: Duration) -> Duration {
+    let d = backoff_delay(attempt, base, max);
+    if d.is_zero() {
+        return d;
+    }
+    let jitter: f64 = rand::Rng::gen_range(&mut rand::thread_rng(), 0.75..=1.25);
+    Duration::from_secs_f64((d.as_secs_f64() * jitter).min(max.as_secs_f64()))
+}
 
 #[derive(Clone, Debug)]
 pub struct PoolConfig {
@@ -50,6 +68,7 @@ struct EndpointState {
     ewma_secs_per_mib: f64,
     samples: u64,
     consecutive_failures: u32,
+    throttle_streak: u32,
     cooldowns: u32,
     cooldown_until: Option<Instant>,
     disabled: bool,
@@ -461,6 +480,7 @@ impl CdnPool {
         };
         s.samples += 1;
         s.consecutive_failures = 0;
+        s.throttle_streak = 0;
         s.cooldowns = 0;
     }
 
@@ -492,8 +512,11 @@ impl CdnPool {
 
     fn record_throttled(&self, ep: &Endpoint) {
         let mut s = ep.state.lock();
-        s.cooldown_until = Some(Instant::now() + Duration::from_secs(10));
+        s.throttle_streak = s.throttle_streak.saturating_add(1);
+        let secs = (5u64 << s.throttle_streak.min(4)).min(60);
+        s.cooldown_until = Some(Instant::now() + Duration::from_secs(secs));
         s.ewma_secs_per_mib = s.ewma_secs_per_mib.max(0.5) * 1.5;
+        tracing::debug!("throttled {}; cooling down for {secs}s", ep.label());
     }
 
     /// The penalty applied when a chunk from this endpoint fails verification.
@@ -670,12 +693,16 @@ impl CdnPool {
     pub async fn download(self: &Arc<Self>, depot: DepotRef, path: &str, expected_len: Option<u64>, mut exclude: Vec<usize>) -> Result<(Vec<u8>, usize)> {
         let mut last_err: Option<Error> = None;
         let mut not_found = 0usize;
+        let mut cycles = 0usize;
         for attempt in 0..MAX_ATTEMPTS {
             let Some(slot) = self.acquire(&exclude, depot.depot_id).await else {
                 if !exclude.is_empty() && attempt + 1 < MAX_ATTEMPTS {
-                    // Every endpoint was tried; give them all another chance.
+                    // Every endpoint was tried; give them all another chance after backing off.
                     exclude.clear();
-                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    cycles += 1;
+                    let delay = jittered_backoff(cycles, Duration::from_secs(1), Duration::from_secs(30));
+                    tracing::debug!("all CDN endpoints tried for {path}; backing off {delay:?} before retry cycle {cycles}");
+                    tokio::time::sleep(delay).await;
                     continue;
                 }
                 break;
@@ -813,4 +840,37 @@ struct Hedge<'a> {
     depot: DepotRef,
     path: &'a str,
     expected_len: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_scales_exponentially_and_clamps() {
+        let base = Duration::from_secs(1);
+        let max = Duration::from_secs(30);
+        assert_eq!(backoff_delay(0, base, max), Duration::ZERO);
+        assert_eq!(backoff_delay(1, base, max), Duration::from_secs(1));
+        assert_eq!(backoff_delay(2, base, max), Duration::from_secs(2));
+        assert_eq!(backoff_delay(3, base, max), Duration::from_secs(4));
+        assert_eq!(backoff_delay(5, base, max), Duration::from_secs(16));
+        assert_eq!(backoff_delay(100, base, max), max);
+    }
+
+    #[test]
+    fn jittered_backoff_stays_within_bounds() {
+        let base = Duration::from_secs(2);
+        let max = Duration::from_secs(30);
+        assert_eq!(jittered_backoff(0, base, max), Duration::ZERO);
+        for attempt in [1usize, 2, 4, 8] {
+            let unjittered = backoff_delay(attempt, base, max).as_secs_f64();
+            let min = unjittered * 0.75;
+            let upper = (unjittered * 1.25).min(max.as_secs_f64());
+            for _ in 0..32 {
+                let d = jittered_backoff(attempt, base, max).as_secs_f64();
+                assert!(d >= min - 1e-9 && d <= upper + 1e-9, "attempt {attempt}: {d} not in [{min}, {upper}]");
+            }
+        }
+    }
 }
