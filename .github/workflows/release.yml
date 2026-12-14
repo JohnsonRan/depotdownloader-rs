@@ -21,6 +21,36 @@ jobs:
     permissions:
       contents: read
 
+  version:
+    name: Tag matches Cargo.toml
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Compare tag and package version
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          elif [ "$REF_TYPE" = "tag" ]; then
+            TAG="$REF_NAME"
+          else
+            echo "Dry run without a tag; nothing to compare."
+            exit 0
+          fi
+          VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          if [ "$TAG" != "v$VERSION" ]; then
+            echo "::error::Tag $TAG does not match Cargo.toml version $VERSION (expected v$VERSION)."
+            exit 1
+          fi
+          echo "Tag $TAG matches Cargo.toml version $VERSION."
+
   build:
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
@@ -147,7 +177,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: [ci, build]
+    needs: [ci, version, build]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v8
