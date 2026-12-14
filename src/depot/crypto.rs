@@ -12,7 +12,7 @@ pub type DepotKey = [u8; 32];
 /// Decrypt `data` in place (IV block followed by CBC ciphertext) and return the
 /// plaintext range within `data` (it starts at offset 16).
 pub fn symmetric_decrypt_in_place<'a>(data: &'a mut [u8], key: &DepotKey) -> Result<&'a mut [u8]> {
-    if data.len() < 32 || (data.len() - 16) % 16 != 0 {
+    if data.len() < 32 || !(data.len() - 16).is_multiple_of(16) {
         return Err(Error::Corrupt(format!(
             "encrypted buffer has invalid length {}",
             data.len()
@@ -72,9 +72,6 @@ mod tests {
     #[test]
     fn wrong_key_fails_or_differs() {
         let ct = encrypt(b"hello world", &[1u8; 32], [9u8; 16]);
-        match symmetric_decrypt(&ct, &[2u8; 32]) {
-            Ok(p) => assert_ne!(p, b"hello world"),
-            Err(_) => {}
-        }
+        if let Ok(p) = symmetric_decrypt(&ct, &[2u8; 32]) { assert_ne!(p, b"hello world") }
     }
 }

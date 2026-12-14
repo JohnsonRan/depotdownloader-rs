@@ -127,7 +127,7 @@ impl CmConnection {
                 while let Some(msg) = stream.next().await {
                     match msg {
                         Ok(WsMessage::Binary(data)) => {
-                            if let Err(e) = dispatch(&shared, Bytes::from(data)) {
+                            if let Err(e) = dispatch(&shared, data) {
                                 tracing::debug!("dropping malformed CM message from {endpoint}: {e}");
                             }
                         }
@@ -361,12 +361,11 @@ fn dispatch(shared: &Shared, data: Bytes) -> Result<()> {
     }
 
     let target = packet.header.jobid_target.unwrap_or(NO_JOB);
-    if target != NO_JOB {
-        if let Some(tx) = shared.jobs.lock().get(&target) {
+    if target != NO_JOB
+        && let Some(tx) = shared.jobs.lock().get(&target) {
             let _ = tx.send(packet);
             return Ok(());
         }
-    }
     if let Some(tx) = shared.events.lock().as_ref() {
         let _ = tx.send(packet);
     }
