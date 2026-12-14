@@ -1,5 +1,5 @@
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -90,16 +90,19 @@ async fn run(raw: Vec<String>) -> u8 {
     let manifest_only = args.has("-manifest-only");
     let cell_id = arg!(args.get::<i64>("-cellid")).filter(|&c| c > 0).unwrap_or(0) as u32;
 
-    let mut file_filter = None;
-    if let Some(list) = args.get_str("-filelist") {
-        match std::fs::read_to_string(&list).map_err(|e| e.to_string()).and_then(|t| FileFilter::parse(&t).map_err(|e| e.to_string())) {
-            Ok(f) => {
-                file_filter = Some(f);
-                println!("Using filelist: '{list}'.");
-            }
-            Err(e) => println!("Warning: Unable to load filelist: {e}"),
+    // Never turn a failed filter into an unrestricted depot download.
+    let file_filter = match args.get_str("-filelist") {
+        Some(list) => {
+            let filter = arg!(
+                FileFilter::load(Path::new(&list))
+                    .map_err(|e| format!("Error: Unable to load filelist '{list}': {e}"))
+            );
+            println!("Using filelist: '{list}'.");
+            Some(filter)
         }
-    }
+        None if args.has("-filelist") => bail!("Error: -filelist requires a path."),
+        None => None,
+    };
 
     let install_dir = args.get_str("-dir").filter(|d| !d.trim().is_empty()).map(PathBuf::from);
     let verify_all = args.has("-verify-all") || args.has("-verify_all") || args.has("-validate");

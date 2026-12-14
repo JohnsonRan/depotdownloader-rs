@@ -49,10 +49,33 @@ pub struct FileFilter {
 }
 
 impl FileFilter {
+    /// Like File.ReadAllLines, recognize BOMs in lists written by Windows editors and PowerShell.
+    pub fn load(path: &Path) -> Result<Self> {
+        let bytes = fs::read(path)?;
+        let decode = match bytes.as_slice() {
+            [0xff, 0xfe, ..] => u16::from_le_bytes,
+            [0xfe, 0xff, ..] => u16::from_be_bytes,
+            _ => {
+                let text = std::str::from_utf8(&bytes)
+                    .map_err(|e| Error::other(format!("invalid UTF-8: {e}")))?;
+                return Self::parse(text);
+            }
+        };
+        let (pairs, remainder) = bytes[2..].as_chunks::<2>();
+        if !remainder.is_empty() {
+            return Err(Error::other("truncated UTF-16 filelist"));
+        }
+        let units = pairs.iter().copied().map(decode);
+        let text: String = char::decode_utf16(units)
+            .collect::<Result<_, _>>()
+            .map_err(|e| Error::other(format!("invalid UTF-16: {e}")))?;
+        Self::parse(&text)
+    }
+
     pub fn parse(text: &str) -> Result<Self> {
         let mut f = FileFilter::default();
-        for line in text.lines() {
-            let line = line.trim_end_matches('\r');
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        for line in text.split(['\r', '\n']) {
             if line.trim().is_empty() {
                 continue;
             }
