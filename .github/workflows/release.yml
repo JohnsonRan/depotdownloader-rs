@@ -15,6 +15,12 @@ permissions:
   contents: write
 
 jobs:
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
   build:
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
@@ -141,7 +147,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: build
+    needs: [ci, build]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v8
