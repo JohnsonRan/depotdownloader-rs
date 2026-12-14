@@ -5,6 +5,26 @@ It downloads Steam depots from multiple CDN endpoints in parallel. It uses Steam
 manifest and chunk formats and shares the `.DepotDownloader` installation cache
 with the original tool. The Rust binary does not require .NET or the Steam client.
 
+## Install
+
+### Prebuilt binaries (`cargo-binstall` or GitHub Releases)
+
+If you have [`cargo-binstall`](https://github.com/cargo-bins/cargo-binstall), you can install the prebuilt Linux/Windows release archive without compiling locally:
+
+```sh
+cargo binstall depotdownloader-rs
+```
+
+You can also download the archive for your platform directly from [GitHub Releases](https://github.com/JohnsonRan/depotdownloader-rs/releases).
+
+### From crates.io (compile from source)
+
+Requires Rust 1.95 or newer and a native build toolchain (C/C++ compiler and CMake):
+
+```sh
+cargo install depotdownloader-rs --locked
+```
+
 ## Build and run
 
 Use Rust 1.95 or newer and a native build toolchain (C/C++ compiler and CMake).

@@ -1,11 +1,19 @@
 [package]
-name = "depotdownloader"
+name = "depotdownloader-rs"
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Steam depot downloader: a Rust port of SteamRE/DepotDownloader with a multi-CDN download engine"
 license = "GPL-2.0-only"
-publish = false
+readme = "README.md"
+repository = "https://github.com/JohnsonRan/depotdownloader-rs"
+keywords = ["steam", "depot", "downloader", "cli", "cdn"]
+categories = ["command-line-utilities", "network-programming"]
+exclude = [".github/*"]
+
+[lib]
+name = "depotdownloader"
+path = "src/lib.rs"
 
 [[bin]]
 name = "depotdownloader"
@@ -77,3 +85,16 @@ strip = "symbols"
 
 [profile.dev.package."*"]
 opt-level = 2
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/depotdownloader-v{ version }-{ target }.tar.gz"
+bin-dir = "depotdownloader-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/depotdownloader-v{ version }-{ target }.zip"
+pkg-fmt = "zip"
+
+[package.metadata.binstall.overrides.aarch64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/depotdownloader-v{ version }-{ target }.zip"
+pkg-fmt = "zip"
