@@ -107,35 +107,17 @@ pub fn plan_file(
         let f = File::create(&final_path).map_err(|e| alloc_err(&final_path, e))?;
         f.set_len(file.size).map_err(|e| alloc_err(&final_path, e))?;
         file.chunks.clone()
-    } else if let Some(old) = old {
-        let hash_matches = old.hash == file.hash;
-        if hash_matches && !verify_all {
-            Vec::new()
-        } else {
-            if verify_all && verbose {
-                println!("Validating {}", final_path.display());
-            }
-            update_from_old(&final_path, &staging_path, file, old, hash_matches)?
-        }
     } else {
-        // No old manifest entry for this file: validate what is on disk.
-        let mut f = OpenOptions::new().read(true).write(true).open(&final_path)?;
-        if f.metadata()?.len() != file.size {
-            f.set_len(file.size).map_err(|e| alloc_err(&final_path, e))?;
-        }
-        if verbose {
+        if verbose && (verify_all || old.is_none()) {
             println!("Validating {}", final_path.display());
         }
-        let mut chunks: Vec<&ChunkData> = file.chunks.iter().collect();
-        chunks.sort_by_key(|c| c.offset);
-        let mut buf = Vec::new();
-        let mut needed = Vec::new();
-        for c in chunks {
-            if !chunk_matches(&mut f, c.offset, c.uncompressed_len, c.checksum, &mut buf)? {
-                needed.push(c.clone());
+        match old {
+            Some(prev) if prev.hash != file.hash => {
+                update_from_old(&final_path, &staging_path, file, prev)?
             }
+            Some(_) if !verify_all => Vec::new(),
+            _ => validate_in_place(&final_path, file)?,
         }
-        needed
     };
 
     let exec = file.is_executable();
@@ -149,8 +131,35 @@ pub fn plan_file(
     Ok(PlannedFile { path: final_path, needed })
 }
 
+/// Check each target offset, not just each chunk ID: identical chunks can occur more than once.
+fn validate_in_place(path: &Path, file: &FileData) -> Result<Vec<ChunkData>> {
+    let mut f = File::open(path)?;
+    if f.metadata()?.len() != file.size {
+        OpenOptions::new()
+            .write(true)
+            .open(path)?
+            .set_len(file.size)
+            .map_err(|e| alloc_err(path, e))?;
+    }
+    let mut chunks: Vec<&ChunkData> = file.chunks.iter().collect();
+    chunks.sort_by_key(|c| c.offset);
+    let mut buf = Vec::new();
+    let mut needed = Vec::new();
+    for c in chunks {
+        if !chunk_matches(&mut f, c.offset, c.uncompressed_len, c.checksum, &mut buf)? {
+            needed.push(c.clone());
+        }
+    }
+    Ok(needed)
+}
+
 /// Reuse chunks shared with the old version of the file, returning the chunks to download.
-fn update_from_old(final_path: &Path, staging_path: &Path, file: &FileData, old: &FileData, hash_matches: bool) -> Result<Vec<ChunkData>> {
+fn update_from_old(
+    final_path: &Path,
+    staging_path: &Path,
+    file: &FileData,
+    old: &FileData,
+) -> Result<Vec<ChunkData>> {
     let old_by_id: HashMap<ChunkId, &ChunkData> = old.chunks.iter().map(|c| (c.id, c)).collect();
     let mut needed = Vec::new();
     let mut matches: Vec<(&ChunkData, &ChunkData)> = Vec::new();
@@ -173,10 +182,6 @@ fn update_from_old(final_path: &Path, staging_path: &Path, file: &FileData, old:
                 needed.push(n.clone());
             }
         }
-    }
-
-    if hash_matches && needed.is_empty() {
-        return Ok(needed);
     }
 
     if copies.iter().all(|(o, n)| o.offset == n.offset) {
@@ -210,4 +215,85 @@ fn update_from_old(final_path: &Path, staging_path: &Path, file: &FileData, old:
     }
     fs::remove_file(staging_path)?;
     Ok(needed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha1::{Digest, Sha1};
+
+    fn manifest_file(data: &[u8]) -> FileData {
+        FileData {
+            name: "game.bin".into(),
+            name_hash: Default::default(),
+            flags: 0,
+            size: data.len() as u64,
+            hash: Sha1::digest(data).to_vec().into(),
+            link_target: String::new(),
+            chunks: data
+                .chunks(4)
+                .enumerate()
+                .map(|(i, chunk)| ChunkData {
+                    id: ChunkId(Sha1::digest(chunk).into()),
+                    checksum: adler_hash(chunk),
+                    offset: (i * 4) as u64,
+                    compressed_len: 0,
+                    uncompressed_len: chunk.len() as u32,
+                })
+                .collect(),
+        }
+    }
+
+    fn plan(existing: &[u8], old: &[u8], target: &[u8], verify: bool) -> (Vec<u64>, Vec<u8>) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let file = manifest_file(target);
+        fs::write(root.join(&file.name), existing).unwrap();
+        let previous = manifest_file(old);
+        let planned = plan_file(
+            root,
+            &root.join("staging"),
+            &file,
+            Some(&previous),
+            verify,
+            false,
+        )
+        .unwrap();
+        let offsets = planned.needed.iter().map(|c| c.offset).collect();
+        (offsets, fs::read(planned.path).unwrap())
+    }
+
+    #[test]
+    fn validate_removes_trailing_bytes_without_downloading() {
+        for target in [b"data".as_slice(), b""] {
+            let (needed, contents) = plan(b"dataextra", target, target, true);
+            assert!(needed.is_empty());
+            assert_eq!(contents, target);
+        }
+    }
+
+    #[test]
+    fn validate_checks_each_occurrence_of_a_repeated_chunk() {
+        let target = b"datadata";
+        for (existing, damaged) in [(b"xxxxdata", 0), (b"dataxxxx", 4)] {
+            let (needed, _) = plan(existing, target, target, true);
+            assert_eq!(needed, [damaged]);
+        }
+    }
+
+    #[test]
+    fn truncated_file_needs_only_the_incomplete_chunk() {
+        let target = b"datafile";
+        let (needed, contents) = plan(b"datafi", target, target, true);
+        assert_eq!(needed, [4]);
+        assert_eq!(contents.len(), target.len());
+    }
+
+    #[test]
+    fn update_reuses_moved_chunks_before_fetching_new_ones() {
+        let old = b"datafile";
+        let (needed, contents) = plan(old, old, b"filedata1234", false);
+        assert_eq!(needed, [8]);
+        assert_eq!(&contents[..8], b"filedata");
+    }
 }

@@ -58,6 +58,9 @@ hex = "0.4"
 mimalloc = { version = "0.1", default-features = false }
 hostname = "0.4"
 
+[dev-dependencies]
+tempfile = "3"
+
 [build-dependencies]
 prost-build = "0.14"
 protox = "0.10"
