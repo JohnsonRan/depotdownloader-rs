@@ -243,7 +243,7 @@ mod tests {
     #[test]
     fn process_chunk_into_reuses_buffer_across_sizes() {
         use aes::Aes256;
-        use aes::cipher::{BlockEncrypt, BlockEncryptMut, KeyInit, KeyIvInit, generic_array::GenericArray, block_padding::Pkcs7};
+        use aes::cipher::{Array, BlockCipherEncrypt, BlockModeEncrypt, KeyInit, KeyIvInit, block_padding::Pkcs7};
 
         fn seal_vzstd(plain: &[u8], key: &DepotKey, iv: [u8; 16]) -> Vec<u8> {
             let comp = zstd::bulk::compress(plain, 3).unwrap();
@@ -254,13 +254,15 @@ mod tests {
             framed.extend_from_slice(&[0, 0, 0, 0]);
             framed.extend_from_slice(b"zsv");
 
-            let ecb = Aes256::new(GenericArray::from_slice(key));
-            let mut enc_iv = GenericArray::clone_from_slice(&iv);
+            let key = Array::from(*key);
+            let iv = Array::from(iv);
+            let ecb = Aes256::new(&key);
+            let mut enc_iv = iv;
             ecb.encrypt_block(&mut enc_iv);
-            let cbc = cbc::Encryptor::<Aes256>::new(GenericArray::from_slice(key), GenericArray::from_slice(&iv));
+            let cbc = cbc::Encryptor::<Aes256>::new(&key, &iv);
             let mut body = vec![0u8; framed.len() + 16];
             body[..framed.len()].copy_from_slice(&framed);
-            let ct = cbc.encrypt_padded_mut::<Pkcs7>(&mut body, framed.len()).unwrap();
+            let ct = cbc.encrypt_padded::<Pkcs7>(&mut body, framed.len()).unwrap();
             let mut out = enc_iv.to_vec();
             out.extend_from_slice(ct);
             out

@@ -2,8 +2,7 @@
 //! to the CBC/PKCS#7 ciphertext. Used for depot chunks and manifest filenames.
 
 use aes::Aes256;
-use aes::cipher::generic_array::GenericArray;
-use aes::cipher::{BlockDecrypt, BlockDecryptMut, KeyInit, KeyIvInit, block_padding::Pkcs7};
+use aes::cipher::{Array, BlockCipherDecrypt, BlockModeDecrypt, KeyInit, KeyIvInit, block_padding::Pkcs7};
 
 use crate::error::{Error, Result};
 
@@ -19,14 +18,15 @@ pub fn symmetric_decrypt_in_place<'a>(data: &'a mut [u8], key: &DepotKey) -> Res
         )));
     }
 
-    let ecb = Aes256::new(GenericArray::from_slice(key));
-    let mut iv = GenericArray::clone_from_slice(&data[..16]);
+    let key = Array::from(*key);
+    let ecb = Aes256::new(&key);
+    let mut iv = Array::from(<[u8; 16]>::try_from(&data[..16]).unwrap());
     ecb.decrypt_block(&mut iv);
 
     let (_, body) = data.split_at_mut(16);
-    let cbc = cbc::Decryptor::<Aes256>::new(GenericArray::from_slice(key), &iv);
+    let cbc = cbc::Decryptor::<Aes256>::new(&key, &iv);
     let len = cbc
-        .decrypt_padded_mut::<Pkcs7>(body)
+        .decrypt_padded::<Pkcs7>(body)
         .map_err(|_| Error::Corrupt("bad PKCS#7 padding (wrong depot key?)".into()))?
         .len();
     Ok(&mut body[..len])
@@ -44,16 +44,18 @@ pub fn symmetric_decrypt(data: &[u8], key: &DepotKey) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aes::cipher::{BlockEncrypt, BlockEncryptMut, block_padding::Pkcs7};
+    use aes::cipher::{BlockCipherEncrypt, BlockModeEncrypt, block_padding::Pkcs7};
 
     fn encrypt(plain: &[u8], key: &DepotKey, iv: [u8; 16]) -> Vec<u8> {
-        let ecb = Aes256::new(GenericArray::from_slice(key));
-        let mut enc_iv = GenericArray::clone_from_slice(&iv);
+        let key = Array::from(*key);
+        let iv = Array::from(iv);
+        let ecb = Aes256::new(&key);
+        let mut enc_iv = iv;
         ecb.encrypt_block(&mut enc_iv);
-        let cbc = cbc::Encryptor::<Aes256>::new(GenericArray::from_slice(key), GenericArray::from_slice(&iv));
+        let cbc = cbc::Encryptor::<Aes256>::new(&key, &iv);
         let mut buf = vec![0u8; plain.len() + 16];
         buf[..plain.len()].copy_from_slice(plain);
-        let ct = cbc.encrypt_padded_mut::<Pkcs7>(&mut buf, plain.len()).unwrap();
+        let ct = cbc.encrypt_padded::<Pkcs7>(&mut buf, plain.len()).unwrap();
         let mut out = enc_iv.to_vec();
         out.extend_from_slice(ct);
         out

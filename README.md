@@ -7,7 +7,7 @@ with the original tool. The Rust binary does not require .NET or the Steam clien
 
 ## Build and run
 
-Use Rust 1.88 or newer and a native build toolchain (C/C++ compiler and CMake).
+Use Rust 1.95 or newer and a native build toolchain (C/C++ compiler and CMake).
 The build uses the bundled protobuf definitions; no separate `protoc` is required.
 
 ```sh

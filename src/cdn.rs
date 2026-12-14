@@ -45,7 +45,7 @@ pub(crate) fn jittered_backoff(attempt: usize, base: Duration, max: Duration) ->
     if d.is_zero() {
         return d;
     }
-    let jitter: f64 = rand::Rng::gen_range(&mut rand::thread_rng(), 0.75..=1.25);
+    let jitter: f64 = rand::RngExt::random_range(&mut rand::rng(), 0.75..=1.25);
     Duration::from_secs_f64((d.as_secs_f64() * jitter).min(max.as_secs_f64()))
 }
 

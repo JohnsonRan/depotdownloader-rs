@@ -65,13 +65,13 @@ async fn call<Req: prost::Message, Resp: prost::Message + Default>(
 }
 
 fn encrypt_password(modulus_hex: &str, exponent_hex: &str, password: &str) -> Result<String> {
-    use rsa::{BigUint, Pkcs1v15Encrypt, RsaPublicKey};
+    use rsa::{BoxedUint, PublicKey};
     let n = hex::decode(modulus_hex).map_err(|e| Error::Protocol(format!("bad RSA modulus: {e}")))?;
     let e = hex::decode(exponent_hex).map_err(|e| Error::Protocol(format!("bad RSA exponent: {e}")))?;
-    let key = RsaPublicKey::new(BigUint::from_bytes_be(&n), BigUint::from_bytes_be(&e))
+    let key = PublicKey::new(BoxedUint::from_be_slice_vartime(&n), BoxedUint::from_be_slice_vartime(&e))
         .map_err(|e| Error::Protocol(format!("bad RSA key: {e}")))?;
     let enc = key
-        .encrypt(&mut rand::thread_rng(), Pkcs1v15Encrypt, password.as_bytes())
+        .pkcs1v15_encrypt(password.as_bytes())
         .map_err(|e| Error::Protocol(format!("RSA encryption failed: {e}")))?;
     Ok(base64::engine::general_purpose::STANDARD.encode(enc))
 }
@@ -291,5 +291,20 @@ async fn wait_for_result(
         if !poll_loop {
             return Err(Error::steam(EResult::FAIL, "Authentication failed"));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encrypt_password_produces_modulus_sized_ciphertext() {
+        let mut modulus = [0u8; 128];
+        modulus[0] = 0x9f;
+        modulus[127] = 0x01;
+        let enc = encrypt_password(&hex::encode(modulus), "010001", "secret-pass").unwrap();
+        let raw = base64::engine::general_purpose::STANDARD.decode(enc).unwrap();
+        assert_eq!(raw.len(), 128);
     }
 }

@@ -2,7 +2,7 @@
 name = "depotdownloader"
 version = "0.1.1"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.95"
 description = "Steam depot downloader: a Rust port of SteamRE/DepotDownloader with a multi-CDN download engine"
 license = "GPL-2.0-only"
 publish = false
@@ -16,7 +16,7 @@ thiserror = "2"
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "time", "sync", "fs", "io-util", "signal"] }
 futures = "0.3"
 bytes = "1"
-parking_lot = "0.12"
+parking_lot = "0.13"
 rayon = "1"
 num_cpus = "1"
 
@@ -27,34 +27,34 @@ rustls-platform-verifier = "0.7"
 prost = "0.14"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rsa = "0.9"
-rand = "0.8"
+rsa = { version = "0.10", features = ["pkcs1v15"] }
+rand = "0.10"
 
 # CDN
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "json", "stream"] }
 url = "2"
 
 # Content processing
-aes = "0.8"
-cbc = "0.1"
-sha1 = "0.10"
+aes = "0.9"
+cbc = "0.2"
+sha1 = "0.11"
 simd-adler32 = "0.3"
 crc32fast = "1"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
-zstd = "0.13"
+zstd = "0.14"
 liblzma = { version = "0.4", features = ["static"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 # CLI and UX
 indicatif = "0.18"
 console = "0.16"
-qrcode = { version = "0.14", default-features = false }
+qrcode = { version = "0.15", default-features = false }
 rpassword = "7"
 regex = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 directories = "6"
-base64 = "0.22"
+base64 = "0.23"
 hex = "0.4"
 hostname = "0.4"
 
