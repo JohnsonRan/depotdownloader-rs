@@ -22,6 +22,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 const DEFAULT_LOGIN_ID: u32 = 0x534B32; // "SK2", as DepotDownloader uses
 const MAX_IO_WORKERS: usize = 4;
 const MAX_DEFAULT_CPU_THREADS: usize = 8;
+const EXIT_UPDATES_AVAILABLE: u8 = 2;
 
 fn main() -> ExitCode {
     let raw: Vec<String> = std::env::args().skip(1).collect();
@@ -48,7 +49,7 @@ fn main() -> ExitCode {
 
 macro_rules! bail {
     ($($t:tt)*) => {{
-        println!($($t)*);
+        ui::status_println(format_args!($($t)*));
         return 1;
     }};
 }
@@ -82,6 +83,8 @@ async fn run(raw: Vec<String>) -> u8 {
 
     let mut args = Args::new(raw);
     let debug = args.has("-debug");
+    let json_output = args.has("-json");
+    ui::set_status_to_stderr(json_output);
     init_logging(debug);
     if debug {
         cli::print_version(true);
@@ -104,6 +107,10 @@ async fn run(raw: Vec<String>) -> u8 {
     }
 
     let manifest_only = args.has("-manifest-only");
+    let check_updates = args.has("-check-updates");
+    if json_output && !check_updates {
+        bail!("Error: -json currently requires -check-updates.");
+    }
     let cell_id = arg!(args.get::<i64>("-cellid")).filter(|&c| c > 0).unwrap_or(0) as u32;
 
     // Never turn a failed filter into an unrestricted depot download.
@@ -113,7 +120,7 @@ async fn run(raw: Vec<String>) -> u8 {
                 FileFilter::load(Path::new(&list))
                     .map_err(|e| format!("Error: Unable to load filelist '{list}': {e}"))
             );
-            println!("Using filelist: '{list}'.");
+            ui::status_println(format_args!("Using filelist: '{list}'."));
             Some(filter)
         }
         None if args.has("-filelist") => bail!("Error: -filelist requires a path."),
@@ -122,6 +129,16 @@ async fn run(raw: Vec<String>) -> u8 {
 
     let install_dir = args.get_str("-dir").filter(|d| !d.trim().is_empty()).map(PathBuf::from);
     let verify_all = args.has("-verify-all") || args.has("-verify_all") || args.has("-validate");
+
+    if check_updates && manifest_only {
+        bail!("Error: -check-updates cannot be used with -manifest-only.");
+    }
+    if check_updates && verify_all {
+        bail!("Error: -check-updates cannot be used with -validate.");
+    }
+    if check_updates && file_filter.is_some() {
+        bail!("Error: -check-updates cannot be used with -filelist.");
+    }
 
     let use_lancache = args.has("-use-lancache");
     let max_downloads: Option<usize> = arg!(args.get("-max-downloads"));
@@ -139,12 +156,16 @@ async fn run(raw: Vec<String>) -> u8 {
     let progress = !args.has("-no-progress") && std::io::stderr().is_terminal();
 
     let mut lancache_ip = None;
-    if use_lancache {
+    if use_lancache && !check_updates {
         lancache_ip = download::detect_lancache().await;
         if lancache_ip.is_some() {
-            println!("Detected Lancache server! Downloads will be directed through the Lancache.");
+            ui::status_println(format_args!(
+                "Detected Lancache server! Downloads will be directed through the Lancache."
+            ));
         } else {
-            println!("No Lancache server detected; downloading directly from Steam.");
+            ui::status_println(format_args!(
+                "No Lancache server detected; downloading directly from Steam."
+            ));
         }
     }
 
@@ -154,6 +175,12 @@ async fn run(raw: Vec<String>) -> u8 {
 
     let pubfile: Option<u64> = arg!(args.get("-pubfile"));
     let ugc: Option<u64> = arg!(args.get("-ugc"));
+    if check_updates
+        && (pubfile.filter(|&p| p != INVALID_MANIFEST_ID).is_some()
+            || ugc.filter(|&u| u != INVALID_MANIFEST_ID).is_some())
+    {
+        bail!("Error: -check-updates cannot be used with -pubfile or -ugc.");
+    }
 
     enum Mode {
         Pubfile(u64),
@@ -169,7 +196,8 @@ async fn run(raw: Vec<String>) -> u8 {
     }
 
     let mut beta_password = None;
-    let (mut all_platforms, mut all_archs, mut all_languages) = (false, false, false);
+    let (mut all_platforms, mut all_archs, mut all_languages, mut languages_only) =
+        (false, false, false, false);
     let mode = if let Some(p) = pubfile.filter(|&p| p != INVALID_MANIFEST_ID) {
         Mode::Pubfile(p)
     } else if let Some(u) = ugc.filter(|&u| u != INVALID_MANIFEST_ID) {
@@ -194,13 +222,20 @@ async fn run(raw: Vec<String>) -> u8 {
             bail!("Error: Cannot specify -osarch when -all-archs is specified.");
         }
         all_languages = args.has("-all-languages");
+        languages_only = args.has("-languages-only");
         let language = args.get_str("-language");
         if all_languages && language.as_deref().is_some_and(|l| !l.is_empty()) {
             bail!("Error: Cannot specify -language when -all-languages is specified.");
         }
+        if languages_only && language.is_none() {
+            all_languages = true;
+        }
         let lv = args.has("-lowviolence");
 
         let depots: Vec<u32> = arg!(args.get_list("-depot"));
+        if languages_only && !depots.is_empty() {
+            bail!("Error: Cannot specify -languages-only when -depot is specified.");
+        }
         let manifests: Vec<u64> = arg!(args.get_list("-manifest"));
         let ids = if !manifests.is_empty() {
             if depots.len() != manifests.len() {
@@ -221,7 +256,9 @@ async fn run(raw: Vec<String>) -> u8 {
             let has_token = accounts.login_token(user).is_some();
             if password.is_none() && (!remember_password || !has_token) {
                 if has_token {
-                    println!("Account \"{user}\" has stored credentials. Did you forget to specify -remember-password?");
+                    ui::status_println(format_args!(
+                        "Account \"{user}\" has stored credentials. Did you forget to specify -remember-password?"
+                    ));
                 }
                 loop {
                     match ui::read_password(&format!("Enter account password for \"{user}\": ")) {
@@ -235,7 +272,9 @@ async fn run(raw: Vec<String>) -> u8 {
                 }
             }
         } else {
-            println!("No username given. Using anonymous account with dedicated server subscription.");
+            ui::status_println(format_args!(
+                "No username given. Using anonymous account with dedicated server subscription."
+            ));
         }
     }
     if let Some(p) = password.as_deref().filter(|p| !p.is_empty()) {
@@ -278,8 +317,8 @@ async fn run(raw: Vec<String>) -> u8 {
     {
         Ok(s) => s,
         Err(e) => {
-            println!();
-            println!("{e}");
+            ui::status_println(format_args!(""));
+            ui::status_println(format_args!("{e}"));
             bail!("Error: InitializeSteam failed");
         }
     };
@@ -308,6 +347,7 @@ async fn run(raw: Vec<String>) -> u8 {
         all_platforms,
         all_archs,
         all_languages,
+        languages_only,
         engine: EngineConfig {
             max_downloads: concurrency,
             cpu_threads: threads.max(1),
@@ -326,21 +366,60 @@ async fn run(raw: Vec<String>) -> u8 {
     };
 
     let mut downloader = ContentDownloader::new(steam.clone(), cfg, &accounts, cancel.clone());
-    let result = match mode {
-        Mode::Pubfile(id) => downloader.download_pubfile(app_id, id).await,
-        Mode::Ugc(id) => downloader.download_ugc(app_id, id).await,
-        Mode::App { ids, branch, os, arch, language, lv } => {
-            downloader
-                .download_app(app_id, ids, &branch, os.as_deref(), arch.as_deref(), language.as_deref(), lv, false)
-                .await
+    match mode {
+        Mode::Pubfile(id) => {
+            let result = downloader.download_pubfile(app_id, id).await;
+            steam.disconnect().await;
+            exit_status(result, "Download cancelled.")
         }
-    };
-    steam.disconnect().await;
+        Mode::Ugc(id) => {
+            let result = downloader.download_ugc(app_id, id).await;
+            steam.disconnect().await;
+            exit_status(result, "Download cancelled.")
+        }
+        Mode::App { ids, branch, os, arch, language, lv } if check_updates => {
+            let result = downloader
+                .check_updates(app_id, ids, &branch, os.as_deref(), arch.as_deref(), language.as_deref(), lv)
+                .await;
+            steam.disconnect().await;
+            match result {
+                Ok(report) => {
+                    if json_output {
+                        match report.to_json_pretty() {
+                            Ok(json) => println!("{json}"),
+                            Err(e) => bail!("{e}"),
+                        }
+                    } else {
+                        println!();
+                        print!("{}", report.format_summary());
+                    }
+                    if report.has_updates() { EXIT_UPDATES_AVAILABLE } else { 0 }
+                }
+                Err(Error::Cancelled) => bail!("Check cancelled."),
+                Err(e) => bail!("{e}"),
+            }
+        }
+        Mode::App { ids, branch, os, arch, language, lv } => {
+            let result = downloader
+                .download_app(app_id, ids, &branch, os.as_deref(), arch.as_deref(), language.as_deref(), lv, false)
+                .await;
+            steam.disconnect().await;
+            exit_status(result, "Download cancelled.")
+        }
+    }
+}
 
+fn exit_status(result: depotdownloader::error::Result<()>, cancelled_msg: &str) -> u8 {
     match result {
         Ok(()) => 0,
-        Err(Error::Cancelled) => bail!("Download cancelled."),
-        Err(e) => bail!("{e}"),
+        Err(Error::Cancelled) => {
+            ui::status_println(format_args!("{cancelled_msg}"));
+            1
+        }
+        Err(e) => {
+            ui::status_println(format_args!("{e}"));
+            1
+        }
     }
 }
 

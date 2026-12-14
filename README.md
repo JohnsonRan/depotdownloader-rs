@@ -29,8 +29,17 @@ depotdownloader -app 232330 -depot 232335 -manifest-only -dir ./manifests
 
 # Fetch only the paths listed in files.txt
 depotdownloader -app 232330 -depot 232335 -filelist files.txt -dir ./server
+
+# Check whether any language depots have remote updates without downloading
+depotdownloader -app 730 -dir ./cs2 -check-updates -languages-only
+depotdownloader -app 730 -dir ./cs2 -check-updates -languages-only -language schinese -json
 ```
 
+- **Update check:** `-check-updates` compares Steam PICS manifests against `.DepotDownloader/depot.config`
+  without downloading files or modifying disk state. It exits `0` when up-to-date, `2` when updates
+  are available or not installed locally, and `1` on errors. Combine with `-languages-only` to check
+  all language depots (or add `-language NAME` for a single language) and `-json` to emit pure JSON
+  on stdout while routing status logs to stderr.
 - **Access:** anonymous login only works for content Steam makes available to that account.
   Use `-username NAME` to be prompted for a password, or `-qr` to sign in by QR code.
   `-remember-password` saves a refresh token in `account.config` under the user's

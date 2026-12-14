@@ -1,8 +1,38 @@
 //! Console interaction: prompts, password entry and QR code rendering.
 
 use std::io::{BufRead, IsTerminal, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::error::{Error, Result};
+
+static STATUS_TO_STDERR: AtomicBool = AtomicBool::new(false);
+
+/// Route human status/progress output to stderr (used when stdout carries JSON).
+pub fn set_status_to_stderr(enabled: bool) {
+    STATUS_TO_STDERR.store(enabled, Ordering::Relaxed);
+}
+
+pub fn status_to_stderr() -> bool {
+    STATUS_TO_STDERR.load(Ordering::Relaxed)
+}
+
+pub fn status_print(args: std::fmt::Arguments<'_>) {
+    if status_to_stderr() {
+        eprint!("{args}");
+        let _ = std::io::stderr().flush();
+    } else {
+        print!("{args}");
+        let _ = std::io::stdout().flush();
+    }
+}
+
+pub fn status_println(args: std::fmt::Arguments<'_>) {
+    if status_to_stderr() {
+        eprintln!("{args}");
+    } else {
+        println!("{args}");
+    }
+}
 
 /// Print `prompt` to stderr and read one trimmed line from stdin without blocking the runtime.
 pub async fn prompt_line(prompt: &str) -> Result<String> {
@@ -26,11 +56,10 @@ pub fn read_password(prompt: &str) -> Result<String> {
     if std::io::stdin().is_terminal() {
         Ok(rpassword::prompt_password(prompt)?)
     } else {
-        print!("{prompt}");
-        let _ = std::io::stdout().flush();
+        status_print(format_args!("{prompt}"));
         let mut line = String::new();
         let n = std::io::stdin().lock().read_line(&mut line)?;
-        println!();
+        status_println(format_args!(""));
         if n == 0 {
             return Err(Error::other("stdin closed while waiting for password"));
         }
@@ -41,7 +70,7 @@ pub fn read_password(prompt: &str) -> Result<String> {
 /// Render a QR code for the Steam mobile app using half-block characters.
 pub fn display_qr(url: &str) {
     use qrcode::{EcLevel, QrCode, render::unicode::Dense1x2};
-    println!("Use the Steam Mobile App to sign in with this QR code:");
+    status_println(format_args!("Use the Steam Mobile App to sign in with this QR code:"));
     match QrCode::with_error_correction_level(url, EcLevel::L) {
         Ok(code) => {
             let image = code
@@ -50,11 +79,11 @@ pub fn display_qr(url: &str) {
                 .light_color(Dense1x2::Dark)
                 .quiet_zone(true)
                 .build();
-            println!("{image}");
+            status_println(format_args!("{image}"));
         }
-        Err(e) => println!("(failed to render QR code: {e})"),
+        Err(e) => status_println(format_args!("(failed to render QR code: {e})")),
     }
-    println!("Or open: {url}");
+    status_println(format_args!("Or open: {url}"));
 }
 
 /// Human readable byte count.

@@ -103,14 +103,14 @@ impl Args {
 }
 
 pub fn print_version(extra: bool) {
-    println!("DepotDownloader-rs v{}", env!("CARGO_PKG_VERSION"));
+    crate::ui::status_println(format_args!("DepotDownloader-rs v{}", env!("CARGO_PKG_VERSION")));
     if extra {
-        println!(
+        crate::ui::status_println(format_args!(
             "Runtime: Rust ({}-{}), {} logical CPUs",
             std::env::consts::OS,
             std::env::consts::ARCH,
             num_cpus::get()
-        );
+        ));
     }
 }
 
@@ -169,6 +169,9 @@ pub fn print_usage() {
     println!("  -threads <#>             - worker threads for decryption, decompression and writes. (default: logical CPUs, max 8)");
     println!("  -no-progress             - print periodic status lines instead of a progress bar.");
     println!("  -verbose                 - print every validated and finished file.");
+    println!("  -check-updates           - compare remote manifests against local depot.config without downloading (exit 0: up-to-date, 2: updates available, 1: error).");
+    println!("  -languages-only          - only select depots that specify a language (defaults to all languages unless -language is given).");
+    println!("  -json                    - print -check-updates output as JSON on stdout (status logs go to stderr).");
     println!();
     println!("  -debug                   - enable verbose debug logging.");
     println!("  -V or --version          - print version and runtime.");

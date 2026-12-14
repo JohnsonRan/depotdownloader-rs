@@ -25,6 +25,7 @@ use crate::error::{Error, Result};
 use crate::steam::client::SteamClient;
 use crate::steam::kv::KeyValue;
 use crate::store::{AccountSettingsStore, DepotConfigStore};
+use crate::ui;
 use engine::{DepotTask, EngineConfig, FileTask};
 use plan::{display_path, join_manifest_path, plan_file};
 
@@ -162,9 +163,415 @@ pub struct DownloadConfig {
     pub all_platforms: bool,
     pub all_archs: bool,
     pub all_languages: bool,
+    pub languages_only: bool,
     pub engine: EngineConfig,
     pub pool: PoolConfig,
     pub lancache_ip: Option<IpAddr>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectedDepot {
+    pub depot_id: u32,
+    pub manifest_id: u64,
+    pub oslist: Option<String>,
+    pub osarch: Option<String>,
+    pub language: Option<String>,
+    pub low_violence: bool,
+    pub shared_install: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DepotFilter<'a> {
+    pub os: &'a str,
+    pub arch: &'a str,
+    pub language: &'a str,
+    pub all_platforms: bool,
+    pub all_archs: bool,
+    pub all_languages: bool,
+    pub languages_only: bool,
+    pub low_violence: bool,
+}
+
+fn selected_depot_from_section(depot_id: u32, manifest_id: u64, section: &KeyValue) -> SelectedDepot {
+    let config = section.get("config");
+    let non_empty = |k: &str| {
+        config
+            .is_valid()
+            .then(|| config.get(k).as_str().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string))
+            .flatten()
+    };
+    SelectedDepot {
+        depot_id,
+        manifest_id,
+        oslist: non_empty("oslist"),
+        osarch: non_empty("osarch"),
+        language: non_empty("language"),
+        low_violence: config.is_valid() && config.get("lowviolence").as_bool(),
+        shared_install: section.get("sharedinstall").as_bool(),
+    }
+}
+
+fn select_depots(
+    depots_section: Option<&KeyValue>,
+    app_id: u32,
+    requested: &[(u32, u64)],
+    filter: DepotFilter<'_>,
+) -> Result<Vec<SelectedDepot>> {
+    if !requested.is_empty() {
+        let mut available: HashMap<u32, &KeyValue> = HashMap::new();
+        if let Some(depots) = depots_section {
+            for section in &depots.children {
+                if section.children.is_empty() {
+                    continue;
+                }
+                if let Ok(id) = section.name.parse::<u32>() {
+                    available.insert(id, section);
+                }
+            }
+        }
+        let mut selected = Vec::with_capacity(requested.len());
+        let mut missing = Vec::new();
+        for &(depot_id, manifest_id) in requested {
+            match available.get(&depot_id) {
+                Some(section) => selected.push(selected_depot_from_section(depot_id, manifest_id, section)),
+                None => missing.push(depot_id.to_string()),
+            }
+        }
+        if !missing.is_empty() {
+            return Err(Error::other(format!(
+                "Depot {} not listed for app {app_id}",
+                missing.join(", ")
+            )));
+        }
+        return Ok(selected);
+    }
+
+    let mut selected = Vec::new();
+    if let Some(depots) = depots_section {
+        for section in &depots.children {
+            if section.children.is_empty() {
+                continue;
+            }
+            let Ok(id) = section.name.parse::<u32>() else { continue };
+            let depot = selected_depot_from_section(id, INVALID_MANIFEST_ID, section);
+            if filter.languages_only && depot.language.is_none() {
+                continue;
+            }
+            if !filter.all_platforms
+                && let Some(list) = depot.oslist.as_deref()
+                && !list
+                    .split(',')
+                    .map(str::trim)
+                    .any(|o| o.eq_ignore_ascii_case(filter.os))
+            {
+                continue;
+            }
+            if !filter.all_archs
+                && let Some(a) = depot.osarch.as_deref()
+                && !a.eq_ignore_ascii_case(filter.arch)
+            {
+                continue;
+            }
+            if !filter.all_languages
+                && let Some(l) = depot.language.as_deref()
+                && !l.eq_ignore_ascii_case(filter.language)
+            {
+                continue;
+            }
+            if !filter.low_violence && depot.low_violence {
+                continue;
+            }
+            selected.push(depot);
+        }
+    }
+
+    if selected.is_empty() {
+        return if filter.languages_only {
+            Err(Error::other(format!("Couldn't find any language depots for app {app_id}")))
+        } else {
+            Err(Error::other(format!("Couldn't find any depots to download for app {app_id}")))
+        };
+    }
+
+    Ok(selected)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DepotUpdateStatus {
+    UpToDate,
+    Outdated,
+    NotInstalled,
+    NoManifest,
+}
+
+impl DepotUpdateStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::UpToDate => "up-to-date",
+            Self::Outdated => "outdated",
+            Self::NotInstalled => "not-installed",
+            Self::NoManifest => "no-manifest",
+        }
+    }
+
+    pub fn needs_update(self) -> bool {
+        matches!(self, Self::Outdated | Self::NotInstalled)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DepotUpdateEntry {
+    pub depot_id: u32,
+    pub language: Option<String>,
+    pub oslist: Option<String>,
+    pub osarch: Option<String>,
+    pub branch: String,
+    pub local_manifest: Option<u64>,
+    pub remote_manifest: Option<u64>,
+    pub status: DepotUpdateStatus,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateCheckReport {
+    pub app_id: u32,
+    pub app_name: String,
+    pub branch: String,
+    pub build_id: u32,
+    pub config_path: PathBuf,
+    pub config_found: bool,
+    pub entries: Vec<DepotUpdateEntry>,
+}
+
+fn classify_depot_update(local: Option<u64>, remote: Option<u64>) -> DepotUpdateStatus {
+    let local = local.filter(|&id| id != INVALID_MANIFEST_ID);
+    let remote = remote.filter(|&id| id != INVALID_MANIFEST_ID);
+    match (local, remote) {
+        (_, None) => DepotUpdateStatus::NoManifest,
+        (None, Some(_)) => DepotUpdateStatus::NotInstalled,
+        (Some(l), Some(r)) if l == r => DepotUpdateStatus::UpToDate,
+        (Some(_), Some(_)) => DepotUpdateStatus::Outdated,
+    }
+}
+
+fn format_os_arch(oslist: Option<&str>, osarch: Option<&str>) -> String {
+    match (oslist, osarch) {
+        (Some(os), Some(arch)) => format!("{os}/{arch}"),
+        (Some(os), None) => os.to_string(),
+        (None, Some(arch)) => arch.to_string(),
+        (None, None) => "-".to_string(),
+    }
+}
+
+impl UpdateCheckReport {
+    pub fn has_updates(&self) -> bool {
+        self.entries.iter().any(|e| e.status.needs_update())
+    }
+
+    pub fn up_to_date_count(&self) -> usize {
+        self.entries.iter().filter(|e| e.status == DepotUpdateStatus::UpToDate).count()
+    }
+
+    pub fn outdated_count(&self) -> usize {
+        self.entries.iter().filter(|e| e.status == DepotUpdateStatus::Outdated).count()
+    }
+
+    pub fn not_installed_count(&self) -> usize {
+        self.entries.iter().filter(|e| e.status == DepotUpdateStatus::NotInstalled).count()
+    }
+
+    pub fn no_manifest_count(&self) -> usize {
+        self.entries.iter().filter(|e| e.status == DepotUpdateStatus::NoManifest).count()
+    }
+
+    pub fn language_updates_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| e.language.is_some() && e.status.needs_update())
+            .count()
+    }
+
+    pub fn format_summary(&self) -> String {
+        use std::fmt::Write as _;
+
+        let mut out = String::new();
+        if self.app_name.is_empty() {
+            let _ = writeln!(out, "App {} | branch: {} | buildid: {}", self.app_id, self.branch, self.build_id);
+        } else {
+            let _ = writeln!(
+                out,
+                "App {} ({}) | branch: {} | buildid: {}",
+                self.app_id, self.app_name, self.branch, self.build_id
+            );
+        }
+        let cfg_state = if self.config_found { "found" } else { "not found" };
+        let _ = writeln!(out, "Config: {} ({cfg_state})", self.config_path.display());
+        let _ = writeln!(out);
+
+        let headers = ["Depot", "Language", "OS/Arch", "Branch", "Local Manifest", "Remote Manifest", "Status"];
+        let rows: Vec<[String; 7]> = self
+            .entries
+            .iter()
+            .map(|e| {
+                [
+                    e.depot_id.to_string(),
+                    e.language.as_deref().unwrap_or("-").to_string(),
+                    format_os_arch(e.oslist.as_deref(), e.osarch.as_deref()),
+                    e.branch.clone(),
+                    e.local_manifest.map_or_else(|| "-".to_string(), |m| m.to_string()),
+                    e.remote_manifest.map_or_else(|| "-".to_string(), |m| m.to_string()),
+                    e.status.label().to_string(),
+                ]
+            })
+            .collect();
+
+        let mut widths = headers.map(str::len);
+        for row in &rows {
+            for (i, cell) in row.iter().enumerate() {
+                widths[i] = widths[i].max(cell.len());
+            }
+        }
+
+        let write_row = |buf: &mut String, cols: &[&str; 7]| {
+            let _ = writeln!(
+                buf,
+                "{:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}  {:<w4$}  {:<w5$}  {}",
+                cols[0],
+                cols[1],
+                cols[2],
+                cols[3],
+                cols[4],
+                cols[5],
+                cols[6],
+                w0 = widths[0],
+                w1 = widths[1],
+                w2 = widths[2],
+                w3 = widths[3],
+                w4 = widths[4],
+                w5 = widths[5],
+            );
+        };
+
+        write_row(&mut out, &headers);
+        let sep: Vec<String> = widths.iter().map(|&w| "-".repeat(w)).collect();
+        write_row(
+            &mut out,
+            &[
+                &sep[0],
+                &sep[1],
+                &sep[2],
+                &sep[3],
+                &sep[4],
+                &sep[5],
+                &sep[6],
+            ],
+        );
+        for row in &rows {
+            write_row(
+                &mut out,
+                &[
+                    &row[0],
+                    &row[1],
+                    &row[2],
+                    &row[3],
+                    &row[4],
+                    &row[5],
+                    &row[6],
+                ],
+            );
+        }
+
+        let _ = writeln!(out);
+        let no_manifest = self.no_manifest_count();
+        let lang_updates = self.language_updates_count();
+        let mut counts = format!(
+            "{} up-to-date, {} outdated, {} not-installed",
+            self.up_to_date_count(),
+            self.outdated_count(),
+            self.not_installed_count(),
+        );
+        if no_manifest > 0 {
+            let _ = write!(counts, ", {no_manifest} no-manifest");
+        }
+        let _ = write!(out, "Summary: {} depot(s) checked ({counts})", self.entries.len());
+        if lang_updates > 0 {
+            let _ = write!(out, "; {lang_updates} language depot(s) need update");
+        }
+        let _ = writeln!(out, ".");
+        out
+    }
+
+    pub fn to_json_pretty(&self) -> Result<String> {
+        #[derive(serde::Serialize)]
+        struct JsonSummary {
+            total: usize,
+            up_to_date: usize,
+            outdated: usize,
+            not_installed: usize,
+            no_manifest: usize,
+            language_updates: usize,
+        }
+
+        #[derive(serde::Serialize)]
+        struct JsonDepotEntry<'a> {
+            depot_id: u32,
+            language: Option<&'a str>,
+            oslist: Option<&'a str>,
+            osarch: Option<&'a str>,
+            branch: &'a str,
+            local_manifest: Option<String>,
+            remote_manifest: Option<String>,
+            status: DepotUpdateStatus,
+        }
+
+        #[derive(serde::Serialize)]
+        struct JsonUpdateCheckReport<'a> {
+            app_id: u32,
+            app_name: &'a str,
+            branch: &'a str,
+            build_id: u32,
+            config_path: String,
+            config_found: bool,
+            has_updates: bool,
+            summary: JsonSummary,
+            depots: Vec<JsonDepotEntry<'a>>,
+        }
+
+        let payload = JsonUpdateCheckReport {
+            app_id: self.app_id,
+            app_name: &self.app_name,
+            branch: &self.branch,
+            build_id: self.build_id,
+            config_path: self.config_path.to_string_lossy().into_owned(),
+            config_found: self.config_found,
+            has_updates: self.has_updates(),
+            summary: JsonSummary {
+                total: self.entries.len(),
+                up_to_date: self.up_to_date_count(),
+                outdated: self.outdated_count(),
+                not_installed: self.not_installed_count(),
+                no_manifest: self.no_manifest_count(),
+                language_updates: self.language_updates_count(),
+            },
+            depots: self
+                .entries
+                .iter()
+                .map(|e| JsonDepotEntry {
+                    depot_id: e.depot_id,
+                    language: e.language.as_deref(),
+                    oslist: e.oslist.as_deref(),
+                    osarch: e.osarch.as_deref(),
+                    branch: &e.branch,
+                    local_manifest: e.local_manifest.map(|m| m.to_string()),
+                    remote_manifest: e.remote_manifest.map(|m| m.to_string()),
+                    status: e.status,
+                })
+                .collect(),
+        };
+
+        serde_json::to_string_pretty(&payload)
+            .map_err(|e| Error::other(format!("failed to serialize update check report: {e}")))
+    }
 }
 
 #[derive(Clone)]
@@ -249,14 +656,14 @@ impl<'a> ContentDownloader<'a> {
         }
         let (tokens, _, denied) = self.steam.pics_access_tokens(&[app_id], &[]).await?;
         if denied.contains(&app_id) {
-            println!("Insufficient privileges to get access token for app {app_id}");
+            ui::status_println(format_args!("Insufficient privileges to get access token for app {app_id}"));
         }
         self.app_tokens.extend(tokens);
         let token = self.app_tokens.get(&app_id).copied().unwrap_or(0);
         let info = self.steam.pics_product_info(&[(app_id, token)], &[]).await?;
         for (id, kv) in info.apps {
             if kv.is_some() {
-                println!("Got AppInfo for {id}");
+                ui::status_println(format_args!("Got AppInfo for {id}"));
             }
             self.app_info.insert(id, kv);
         }
@@ -355,7 +762,7 @@ impl<'a> ContentDownloader<'a> {
             // Shared depots can rely on their parent app for manifests.
             if manifests_missing && let Some(other) = from_app {
                 if other == app_id {
-                    println!("App {app_id}, Depot {depot_id} has depotfromapp of {other}!");
+                    ui::status_println(format_args!("App {app_id}, Depot {depot_id} has depotfromapp of {other}!"));
                     return Ok(INVALID_MANIFEST_ID);
                 }
                 self.request_app_info(other, false).await?;
@@ -374,16 +781,20 @@ impl<'a> ContentDownloader<'a> {
             }
 
             let Some(password) = self.cfg.beta_password.clone().filter(|p| !p.is_empty()) else {
-                println!("Branch {branch} for depot {depot_id} was not found, either it does not exist or it has a password.");
+                ui::status_println(format_args!(
+                    "Branch {branch} for depot {depot_id} was not found, either it does not exist or it has a password."
+                ));
                 return Ok(INVALID_MANIFEST_ID);
             };
 
             if !self.beta_passwords.contains_key(branch) {
                 let (res, keys) = self.steam.check_app_beta_password(app_id, &password).await?;
-                println!("Retrieved {} beta keys with result: {res}", keys.len());
+                ui::status_println(format_args!("Retrieved {} beta keys with result: {res}", keys.len()));
                 self.beta_passwords.extend(keys);
                 if !self.beta_passwords.contains_key(branch) {
-                    println!("Error: Password was invalid for branch {branch} (or the branch does not exist)");
+                    ui::status_println(format_args!(
+                        "Error: Password was invalid for branch {branch} (or the branch does not exist)"
+                    ));
                     return Ok(INVALID_MANIFEST_ID);
                 }
             }
@@ -393,7 +804,7 @@ impl<'a> ContentDownloader<'a> {
                 let hash = self.beta_passwords[branch].clone();
                 let token = self.app_tokens.get(&app_id).copied().unwrap_or(0);
                 let (res, section) = self.steam.pics_private_beta(app_id, token, branch, &hash).await?;
-                println!("Retrieved private beta depot section for {app_id} with result: {res}");
+                ui::status_println(format_args!("Retrieved private beta depot section for {app_id} with result: {res}"));
                 self.private_sections
                     .insert(cache_key.clone(), section.unwrap_or_default());
             }
@@ -496,6 +907,108 @@ impl<'a> ContentDownloader<'a> {
         }))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub async fn check_updates(
+        &mut self,
+        app_id: u32,
+        depot_manifest_ids: Vec<(u32, u64)>,
+        branch: &str,
+        os: Option<&str>,
+        arch: Option<&str>,
+        language: Option<&str>,
+        low_violence: bool,
+    ) -> Result<UpdateCheckReport> {
+        self.request_app_info(app_id, false).await?;
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err(Error::Cancelled);
+        }
+        if self.app_info.get(&app_id).and_then(|v| v.as_ref()).is_none() {
+            if self.steam.is_anonymous() {
+                ui::status_println(format_args!(
+                    "Suggestion: Try logging in with -username or -qr if this app requires account access."
+                ));
+            }
+            return Err(Error::other(format!("Unable to retrieve AppInfo for app {app_id}.")));
+        }
+
+        let selected = select_depots(
+            self.app_section(app_id, "depots"),
+            app_id,
+            &depot_manifest_ids,
+            DepotFilter {
+                os: os.unwrap_or(steam_os()),
+                arch: arch.unwrap_or(steam_arch()),
+                language: language.unwrap_or("english"),
+                all_platforms: self.cfg.all_platforms,
+                all_archs: self.cfg.all_archs,
+                all_languages: self.cfg.all_languages,
+                languages_only: self.cfg.languages_only,
+                low_violence,
+            },
+        )?;
+
+        let config_path = self.config_root().join(CONFIG_DIR).join("depot.config");
+        let config_found = fs::metadata(&config_path).is_ok();
+        let depot_config = DepotConfigStore::load(config_path.clone())?;
+
+        let mut entries = Vec::with_capacity(selected.len());
+        for sel in selected {
+            if self.cancel.load(Ordering::SeqCst) {
+                return Err(Error::Cancelled);
+            }
+            let mut effective_branch = depot_effective_branch(
+                self.app_section(app_id, "depots"),
+                sel.depot_id,
+                branch,
+            )
+            .to_string();
+            let remote = if sel.manifest_id != INVALID_MANIFEST_ID {
+                Some(sel.manifest_id)
+            } else {
+                let mut gid = self
+                    .get_depot_manifest(sel.depot_id, app_id, &effective_branch.clone())
+                    .await?;
+                if gid == INVALID_MANIFEST_ID && !effective_branch.eq_ignore_ascii_case(DEFAULT_BRANCH) {
+                    effective_branch = DEFAULT_BRANCH.to_string();
+                    gid = self
+                        .get_depot_manifest(sel.depot_id, app_id, &effective_branch.clone())
+                        .await?;
+                }
+                (gid != INVALID_MANIFEST_ID).then_some(gid)
+            };
+            let local = depot_config
+                .installed_manifest(sel.depot_id)
+                .filter(|&id| id != INVALID_MANIFEST_ID);
+            let status = classify_depot_update(local, remote);
+            entries.push(DepotUpdateEntry {
+                depot_id: sel.depot_id,
+                language: sel.language,
+                oslist: sel.oslist,
+                osarch: sel.osarch,
+                branch: effective_branch,
+                local_manifest: local,
+                remote_manifest: remote,
+                status,
+            });
+        }
+
+        if entries.iter().all(|e| e.status == DepotUpdateStatus::NoManifest) {
+            return Err(Error::other(format!(
+                "No downloadable manifests found for app {app_id} on branch '{branch}'"
+            )));
+        }
+
+        Ok(UpdateCheckReport {
+            app_id,
+            app_name: self.app_name(app_id),
+            branch: branch.to_string(),
+            build_id: self.build_number(app_id, branch),
+            config_path,
+            config_found,
+            entries,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)] // mirrors DepotDownloader's DownloadAppAsync
     pub async fn download_app(
         &mut self,
@@ -525,85 +1038,36 @@ impl<'a> ContentDownloader<'a> {
             }
         }
 
-        let has_specific = !depot_manifest_ids.is_empty();
-        let mut expected: Vec<u32> = depot_manifest_ids.iter().map(|(d, _)| *d).collect();
-        let mut found: Vec<u32> = Vec::new();
-
         if is_ugc {
+            let expected: Vec<u32> = depot_manifest_ids.iter().map(|(d, _)| *d).collect();
             let workshop_depot = self
                 .app_section(app_id, "depots")
                 .and_then(|d| d.get("workshopdepot").as_u32())
                 .unwrap_or(0);
             if workshop_depot != 0 && !expected.contains(&workshop_depot) {
-                expected.push(workshop_depot);
                 depot_manifest_ids = depot_manifest_ids
                     .into_iter()
                     .map(|(_, m)| (workshop_depot, m))
                     .collect();
             }
-            found.extend(expected.iter().copied());
         } else {
             println!("Using app branch: '{branch}'.");
-            let os = os.unwrap_or(steam_os());
-            let arch = arch.unwrap_or(steam_arch());
-            let language = language.unwrap_or("english");
-            if let Some(depots) = self.app_section(app_id, "depots") {
-                for section in &depots.children {
-                    if section.children.is_empty() {
-                        continue;
-                    }
-                    let Ok(id) = section.name.parse::<u32>() else { continue };
-                    if has_specific && !expected.contains(&id) {
-                        continue;
-                    }
-                    if !has_specific {
-                        let config = section.get("config");
-                        if config.is_valid() {
-                            let non_empty = |k: &str| config.get(k).as_str().map(str::trim).filter(|v| !v.is_empty());
-                            if !self.cfg.all_platforms
-                                && let Some(list) = non_empty("oslist")
-                                && !list.split(',').any(|o| o == os)
-                            {
-                                continue;
-                            }
-                            if !self.cfg.all_archs
-                                && let Some(a) = non_empty("osarch")
-                                && a != arch
-                            {
-                                continue;
-                            }
-                            if !self.cfg.all_languages
-                                && let Some(l) = non_empty("language")
-                                && l != language
-                            {
-                                continue;
-                            }
-                            if !low_violence && config.get("lowviolence").as_bool() {
-                                continue;
-                            }
-                        }
-                    }
-                    found.push(id);
-                    if !has_specific {
-                        depot_manifest_ids.push((id, INVALID_MANIFEST_ID));
-                    }
-                }
-            }
-
-            if depot_manifest_ids.is_empty() && !has_specific {
-                return Err(Error::other(format!("Couldn't find any depots to download for app {app_id}")));
-            }
-            let missing: Vec<String> = expected
-                .iter()
-                .filter(|d| !found.contains(d))
-                .map(u32::to_string)
-                .collect();
-            if !missing.is_empty() {
-                return Err(Error::other(format!(
-                    "Depot {} not listed for app {app_id}",
-                    missing.join(", ")
-                )));
-            }
+            let selected = select_depots(
+                self.app_section(app_id, "depots"),
+                app_id,
+                &depot_manifest_ids,
+                DepotFilter {
+                    os: os.unwrap_or(steam_os()),
+                    arch: arch.unwrap_or(steam_arch()),
+                    language: language.unwrap_or("english"),
+                    all_platforms: self.cfg.all_platforms,
+                    all_archs: self.cfg.all_archs,
+                    all_languages: self.cfg.all_languages,
+                    languages_only: self.cfg.languages_only,
+                    low_violence,
+                },
+            )?;
+            depot_manifest_ids = selected.into_iter().map(|s| (s.depot_id, s.manifest_id)).collect();
         }
 
         let mut infos = Vec::new();
@@ -1242,5 +1706,247 @@ mod tests {
         let cancel = AtomicBool::new(true);
         let res = sleep_or_cancel(Duration::from_secs(60), &cancel).await;
         assert!(matches!(res, Err(Error::Cancelled)));
+    }
+
+    #[test]
+    fn select_depots_filters_languages_only_and_case_insensitive() {
+        let app = KeyValue::parse_text(
+            br#""appinfo" {
+                "depots" {
+                    "1001" { "config" { "oslist" "windows" "osarch" "64" } }
+                    "1002" { "config" { "oslist" "windows" "language" "english" } }
+                    "1003" { "config" { "oslist" "windows" "language" "schinese" } }
+                    "1004" { "config" { "oslist" "linux" "language" "japanese" } }
+                    "228988" { "sharedinstall" "2" }
+                    "branches" { "public" { "buildid" "99" } }
+                }
+            }"#,
+        )
+        .unwrap();
+        let depots = app.find("depots");
+
+        let all_langs = select_depots(
+            depots,
+            730,
+            &[],
+            DepotFilter {
+                os: "windows",
+                arch: "64",
+                language: "english",
+                all_platforms: false,
+                all_archs: false,
+                all_languages: true,
+                languages_only: true,
+                low_violence: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            all_langs.iter().map(|d| d.depot_id).collect::<Vec<_>>(),
+            vec![1002, 1003]
+        );
+        assert_eq!(all_langs[0].language.as_deref(), Some("english"));
+        assert_eq!(all_langs[1].language.as_deref(), Some("schinese"));
+
+        let specific_lang = select_depots(
+            depots,
+            730,
+            &[],
+            DepotFilter {
+                os: "windows",
+                arch: "64",
+                language: "SChinese",
+                all_platforms: false,
+                all_archs: false,
+                all_languages: false,
+                languages_only: true,
+                low_violence: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(specific_lang.iter().map(|d| d.depot_id).collect::<Vec<_>>(), vec![1003]);
+
+        let explicit = select_depots(
+            depots,
+            730,
+            &[(1003, 555), (228988, INVALID_MANIFEST_ID)],
+            DepotFilter {
+                os: "windows",
+                arch: "64",
+                language: "english",
+                all_platforms: false,
+                all_archs: false,
+                all_languages: false,
+                languages_only: false,
+                low_violence: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(explicit[0].manifest_id, 555);
+        assert_eq!(explicit[0].language.as_deref(), Some("schinese"));
+        assert!(explicit[1].shared_install);
+
+        assert!(select_depots(
+            depots,
+            730,
+            &[(9999, INVALID_MANIFEST_ID)],
+            DepotFilter {
+                os: "windows",
+                arch: "64",
+                language: "english",
+                all_platforms: false,
+                all_archs: false,
+                all_languages: false,
+                languages_only: false,
+                low_violence: false,
+            },
+        )
+        .is_err());
+
+        assert!(select_depots(
+            depots,
+            730,
+            &[],
+            DepotFilter {
+                os: "macos",
+                arch: "64",
+                language: "english",
+                all_platforms: false,
+                all_archs: false,
+                all_languages: true,
+                languages_only: true,
+                low_violence: false,
+            },
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn classify_depot_update_covers_all_states() {
+        assert_eq!(classify_depot_update(Some(10), Some(10)), DepotUpdateStatus::UpToDate);
+        assert_eq!(classify_depot_update(Some(10), Some(20)), DepotUpdateStatus::Outdated);
+        assert_eq!(classify_depot_update(None, Some(20)), DepotUpdateStatus::NotInstalled);
+        assert_eq!(
+            classify_depot_update(Some(INVALID_MANIFEST_ID), Some(20)),
+            DepotUpdateStatus::NotInstalled
+        );
+        assert_eq!(classify_depot_update(Some(10), None), DepotUpdateStatus::NoManifest);
+        assert_eq!(
+            classify_depot_update(Some(10), Some(INVALID_MANIFEST_ID)),
+            DepotUpdateStatus::NoManifest
+        );
+    }
+
+    #[test]
+    fn update_check_report_counts_and_formats_summary() {
+        let report = UpdateCheckReport {
+            app_id: 730,
+            app_name: "Counter-Strike 2".into(),
+            branch: "public".into(),
+            build_id: 12345,
+            config_path: PathBuf::from(".DepotDownloader/depot.config"),
+            config_found: true,
+            entries: vec![
+                DepotUpdateEntry {
+                    depot_id: 731,
+                    language: None,
+                    oslist: Some("windows".into()),
+                    osarch: Some("64".into()),
+                    branch: "public".into(),
+                    local_manifest: Some(100),
+                    remote_manifest: Some(100),
+                    status: DepotUpdateStatus::UpToDate,
+                },
+                DepotUpdateEntry {
+                    depot_id: 732,
+                    language: Some("schinese".into()),
+                    oslist: Some("windows".into()),
+                    osarch: None,
+                    branch: "public".into(),
+                    local_manifest: Some(200),
+                    remote_manifest: Some(201),
+                    status: DepotUpdateStatus::Outdated,
+                },
+                DepotUpdateEntry {
+                    depot_id: 733,
+                    language: Some("english".into()),
+                    oslist: None,
+                    osarch: None,
+                    branch: "public".into(),
+                    local_manifest: None,
+                    remote_manifest: Some(300),
+                    status: DepotUpdateStatus::NotInstalled,
+                },
+            ],
+        };
+
+        assert!(report.has_updates());
+        assert_eq!(report.up_to_date_count(), 1);
+        assert_eq!(report.outdated_count(), 1);
+        assert_eq!(report.not_installed_count(), 1);
+        assert_eq!(report.language_updates_count(), 2);
+
+        let text = report.format_summary();
+        assert!(text.contains("App 730 (Counter-Strike 2) | branch: public | buildid: 12345"), "{text}");
+        assert!(text.contains("Config: .DepotDownloader/depot.config (found)"), "{text}");
+        assert!(text.contains("732"), "{text}");
+        assert!(text.contains("schinese"), "{text}");
+        assert!(text.contains("windows/64"), "{text}");
+        assert!(text.contains("outdated"), "{text}");
+        assert!(text.contains("not-installed"), "{text}");
+        assert!(
+            text.contains("Summary: 3 depot(s) checked (1 up-to-date, 1 outdated, 1 not-installed); 2 language depot(s) need update."),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn update_check_report_serializes_json_with_string_manifests() {
+        let large_id = 7_238_901_667_150_908_628u64; // exceeds 2^53 JS safe integer
+        let report = UpdateCheckReport {
+            app_id: 454650,
+            app_name: "Test Game".into(),
+            branch: "public".into(),
+            build_id: 42,
+            config_path: PathBuf::from("depots/.DepotDownloader/depot.config"),
+            config_found: false,
+            entries: vec![
+                DepotUpdateEntry {
+                    depot_id: 454651,
+                    language: Some("schinese".into()),
+                    oslist: Some("windows".into()),
+                    osarch: Some("64".into()),
+                    branch: "public".into(),
+                    local_manifest: None,
+                    remote_manifest: Some(large_id),
+                    status: DepotUpdateStatus::NotInstalled,
+                },
+                DepotUpdateEntry {
+                    depot_id: 454652,
+                    language: Some("english".into()),
+                    oslist: Some("windows".into()),
+                    osarch: Some("64".into()),
+                    branch: "public".into(),
+                    local_manifest: Some(large_id),
+                    remote_manifest: Some(large_id),
+                    status: DepotUpdateStatus::UpToDate,
+                },
+            ],
+        };
+
+        let raw = report.to_json_pretty().unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["app_id"], 454650);
+        assert_eq!(v["has_updates"], true);
+        assert_eq!(v["config_found"], false);
+        assert_eq!(v["summary"]["total"], 2);
+        assert_eq!(v["summary"]["up_to_date"], 1);
+        assert_eq!(v["summary"]["not_installed"], 1);
+        assert_eq!(v["summary"]["language_updates"], 1);
+        assert_eq!(v["depots"][0]["status"], "not-installed");
+        assert!(v["depots"][0]["local_manifest"].is_null());
+        assert_eq!(v["depots"][0]["remote_manifest"], "7238901667150908628");
+        assert_eq!(v["depots"][1]["status"], "up-to-date");
+        assert_eq!(v["depots"][1]["local_manifest"], "7238901667150908628");
     }
 }

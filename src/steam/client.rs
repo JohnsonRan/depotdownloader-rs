@@ -109,11 +109,10 @@ fn should_save_login_token(remember_password: bool, use_qr: bool) -> bool {
 impl SteamClient {
     /// Connect, authenticate (prompting on the console when needed) and log on.
     pub async fn login(http: reqwest::Client, opts: LoginOptions, accounts: &mut AccountSettingsStore) -> Result<Arc<SteamClient>> {
-        print!("Connecting to Steam3...");
-        flush();
+        ui::status_print(format_args!("Connecting to Steam3..."));
         let servers = directory::websocket_servers(&http, opts.cell_id).await;
         let (mut conn, mut events, mut index) = connect_any(&servers, 0).await?;
-        println!(" Done!");
+        ui::status_println(format_args!(" Done!"));
 
         let auth_opts = AuthOptions {
             persistent: opts.remember_password,
@@ -157,7 +156,7 @@ impl SteamClient {
                 Some(c) => c,
                 None => {
                     let result = if opts.use_qr {
-                        println!("Logging in with QR code...");
+                        ui::status_println(format_args!("Logging in with QR code..."));
                         auth::login_with_qr(&conn, auth_opts).await
                     } else {
                         let user = opts.username.clone().unwrap();
@@ -165,7 +164,7 @@ impl SteamClient {
                             Some(p) => p,
                             None => prompt_password(&user).await?,
                         };
-                        println!("Logging '{user}' into Steam3...");
+                        ui::status_println(format_args!("Logging '{user}' into Steam3..."));
                         let guard = accounts.guard_data(&user).map(str::to_string);
                         auth::login_with_credentials(&conn, &user, &pass, guard, auth_opts).await
                     };
@@ -178,10 +177,10 @@ impl SteamClient {
                         Err(e) => return Err(Error::other(format!("Failed to authenticate with Steam: {e}"))),
                     };
                     if opts.use_qr {
-                        println!(
+                        ui::status_println(format_args!(
                             "Success! Next time you can login with -username {} -remember-password instead of -qr.",
                             result.account_name
-                        );
+                        ));
                     }
                     accounts.set_guard_data(&result.account_name, result.new_guard_data.clone());
                     if should_save_login_token(opts.remember_password, opts.use_qr) {
@@ -199,15 +198,14 @@ impl SteamClient {
             };
 
             match &current {
-                Credentials::Anonymous => print!("Logging anonymously into Steam3..."),
-                Credentials::User { account, .. } => print!("Logging '{account}' into Steam3..."),
+                Credentials::Anonymous => ui::status_print(format_args!("Logging anonymously into Steam3...")),
+                Credentials::User { account, .. } => ui::status_print(format_args!("Logging '{account}' into Steam3...")),
             }
-            flush();
 
             let resp = match logon(&conn, &mut events, &current, opts.login_id, opts.cell_id).await {
                 Ok(r) => r,
                 Err(Error::Disconnected) | Err(Error::Timeout(_)) => {
-                    println!(" connection lost, retrying");
+                    ui::status_println(format_args!(" connection lost, retrying"));
                     conn.close();
                     continue;
                 }
@@ -217,23 +215,27 @@ impl SteamClient {
             let result = EResult(body.eresult());
 
             if result == EResult::TRY_ANOTHER_CM {
-                println!(" Retrying Steam3 connection (TryAnotherCM)...");
+                ui::status_println(format_args!(" Retrying Steam3 connection (TryAnotherCM)..."));
                 conn.close();
                 continue;
             }
 
             if creds_from_store && let Some(action) = classify_token_rejection(result) {
-                println!();
+                ui::status_println(format_args!(""));
                 match action {
                     TokenRejection::Remove => {
-                        println!("Stored login token was rejected ({result}); falling back to password login.");
+                        ui::status_println(format_args!(
+                            "Stored login token was rejected ({result}); falling back to password login."
+                        ));
                         if let Some(user) = &opts.username {
                             accounts.remove_login_token(user);
                             accounts.save();
                         }
                     }
                     TokenRejection::Retain => {
-                        println!("Stored login token was rejected ({result}); retaining saved token and falling back to password login.");
+                        ui::status_println(format_args!(
+                            "Stored login token was rejected ({result}); retaining saved token and falling back to password login."
+                        ));
                     }
                 }
                 creds = None;
@@ -243,13 +245,13 @@ impl SteamClient {
             }
 
             if !result.is_ok() {
-                println!();
+                ui::status_println(format_args!(""));
                 return Err(Error::steam(result, "Unable to login to Steam3"));
             }
-            println!(" Done!");
+            ui::status_println(format_args!(" Done!"));
 
             let cell_id = if opts.cell_id == 0 {
-                println!("Using Steam3 suggested CellID: {}", body.cell_id());
+                ui::status_println(format_args!("Using Steam3 suggested CellID: {}", body.cell_id()));
                 body.cell_id()
             } else {
                 opts.cell_id
@@ -345,7 +347,7 @@ impl SteamClient {
             return Ok(conn);
         }
 
-        println!("Lost connection to Steam. Reconnecting");
+        ui::status_println(format_args!("Lost connection to Steam. Reconnecting"));
         let servers = self.cm_servers.lock().clone();
         let creds = self.creds.lock().clone();
         for attempt in 1..=10u64 {
@@ -709,7 +711,7 @@ async fn event_pump(client: std::sync::Weak<SteamClient>, mut events: mpsc::Unbo
                 Ok(list) => {
                     let result = EResult(list.eresult());
                     if !result.is_ok() {
-                        println!("Unable to get license list: {result}");
+                        ui::status_println(format_args!("Unable to get license list: {result}"));
                         continue;
                     }
                     let licenses: Vec<License> = list
@@ -722,7 +724,7 @@ async fn event_pump(client: std::sync::Weak<SteamClient>, mut events: mpsc::Unbo
                         .collect();
                     let first = client.licenses.lock().is_none();
                     if first {
-                        println!("Got {} licenses for account!", licenses.len());
+                        ui::status_println(format_args!("Got {} licenses for account!", licenses.len()));
                     }
                     *client.licenses.lock() = Some(licenses);
                     client.licenses_notify.notify_waiters();
@@ -742,11 +744,6 @@ async fn event_pump(client: std::sync::Weak<SteamClient>, mut events: mpsc::Unbo
             other => tracing::trace!("unhandled CM message {other}"),
         }
     }
-}
-
-fn flush() {
-    use std::io::Write;
-    let _ = std::io::stdout().flush();
 }
 
 async fn prompt_password(user: &str) -> Result<String> {

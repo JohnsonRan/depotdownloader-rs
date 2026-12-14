@@ -277,8 +277,8 @@ async fn wait_for_result(
             session.client_id = resp.new_client_id();
         }
         if qr.is_some() && !resp.new_challenge_url().is_empty() {
-            println!();
-            println!("The QR code has changed:");
+            ui::status_println(format_args!(""));
+            ui::status_println(format_args!("The QR code has changed:"));
             ui::display_qr(resp.new_challenge_url());
         }
         if !resp.refresh_token().is_empty() {
