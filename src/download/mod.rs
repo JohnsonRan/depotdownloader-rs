@@ -25,7 +25,7 @@ use crate::depot::manifest::{DepotManifest, FileData, format_unix_time};
 use crate::error::{Error, Result};
 use crate::steam::client::SteamClient;
 use crate::steam::kv::KeyValue;
-use crate::store::{AccountSettingsStore, DepotConfigStore};
+use crate::store::{AccountSettingsStore, DepotConfigStore, PendingUpdate, ResumeStore};
 use crate::ui;
 use engine::{DepotTask, EngineConfig, FileTask};
 use plan::{display_path, join_manifest_path, plan_file_with_options};
@@ -1349,19 +1349,40 @@ impl<'a> ContentDownloader<'a> {
                 .join(", ")
         );
 
+        let mut resume = ResumeStore::load(config_root.join(CONFIG_DIR).join("resume.config"));
+
         // Fetch all manifests concurrently.
         let mut last_ids = Vec::new();
+        let mut resumed_writes: Vec<Option<HashSet<String>>> = Vec::new();
         for d in &depots {
-            let last = depot_config
-                .installed_manifest(d.depot_id)
-                .unwrap_or(INVALID_MANIFEST_ID);
+            let (last, resumed) = trusted_base(
+                depot_config.installed_manifest(d.depot_id),
+                resume.pending(d.depot_id),
+                d.manifest_id,
+            );
+            let written_files = resumed.map(|p| p.written_files.clone());
             last_ids.push(last);
+            resumed_writes.push(written_files.as_ref().map(|w| w.iter().cloned().collect()));
             if !self.cfg.manifest_only {
-                // If we exit early this forces a full validation next run.
+                // An early exit leaves depot.config invalid, as upstream does; resume.config
+                // keeps the manifest the files this run does not touch still hold.
                 depot_config.set_installed_manifest(d.depot_id, INVALID_MANIFEST_ID);
+                if last == INVALID_MANIFEST_ID {
+                    resume.clear(d.depot_id);
+                } else {
+                    resume.set_pending(
+                        d.depot_id,
+                        PendingUpdate {
+                            from_manifest: last,
+                            to_manifest: d.manifest_id,
+                            written_files: written_files.unwrap_or_default(),
+                        },
+                    );
+                }
             }
         }
         if !self.cfg.manifest_only {
+            resume.save()?;
             depot_config.save()?;
         }
 
@@ -1393,10 +1414,17 @@ impl<'a> ContentDownloader<'a> {
             manifest: DepotManifest,
             previous: Option<DepotManifest>,
             unchanged: bool,
+            /// Manifest recorded in resume.config, or `INVALID_MANIFEST_ID` when none is trusted.
+            base_manifest: u64,
+            /// Files an interrupted run may have written, when this run resumes it.
+            resumed_writes: Option<HashSet<String>>,
         }
 
         let mut prepared = Vec::with_capacity(depots.len());
-        for (info, result) in depots.into_iter().zip(manifests) {
+        let bases = last_ids.into_iter().zip(resumed_writes);
+        for ((info, result), (base_manifest, resumed_writes)) in
+            depots.into_iter().zip(manifests).zip(bases)
+        {
             let pair = result?;
             if self.cancel.load(Ordering::SeqCst) {
                 return Err(Error::Cancelled);
@@ -1420,6 +1448,8 @@ impl<'a> ContentDownloader<'a> {
                 manifest,
                 previous: pair.previous,
                 unchanged: pair.unchanged,
+                base_manifest,
+                resumed_writes,
             });
         }
         if self.cfg.manifest_only {
@@ -1548,7 +1578,8 @@ impl<'a> ContentDownloader<'a> {
                 .unwrap_or_default();
             let files_ref = &p.manifest.files;
             let unchanged = p.unchanged;
-            let planned: Vec<Result<plan::PlannedFile>> = cpu.install(|| {
+            let resumed_writes = p.resumed_writes.as_ref();
+            let planned: Vec<Result<(plan::PlannedFile, &str)>> = cpu.install(|| {
                 files_ref
                     .par_iter()
                     .filter(|f| !f.is_dir())
@@ -1558,28 +1589,49 @@ impl<'a> ContentDownloader<'a> {
                         } else {
                             old_by_name.get(f.name.as_str()).copied()
                         };
+                        // The interrupted run may have written these, however far it got.
+                        let revalidate = resumed_writes.is_some_and(|written| {
+                            written.contains(&f.name) || old.is_some_and(|o| o.hash != f.hash)
+                        });
                         plan_file_with_options(
                             install_dir,
                             &staging_dir,
                             f,
                             old,
+                            revalidate,
                             verify_all,
                             verbose,
                             staging_non_empty,
                             vol_info,
                         )
+                        .map(|pf| (pf, f.name.as_str()))
                     })
                     .collect()
             });
             let mut files = Vec::new();
+            // Files this run does not plan (a narrower filter) stay as the interrupted run left them.
+            let mut written_files: Vec<String> = match resumed_writes {
+                Some(prev) => {
+                    let planned_names: HashSet<&str> =
+                        files_ref.iter().map(|f| f.name.as_str()).collect();
+                    prev.iter()
+                        .filter(|name| !planned_names.contains(name.as_str()))
+                        .cloned()
+                        .collect()
+                }
+                None => Vec::new(),
+            };
             for r in planned {
-                let pf = r?;
+                let (pf, name) = r?;
                 if pf.lazy_create || pf.defer_create {
                     *required_bytes_by_dir
                         .entry(install_dir.to_path_buf())
                         .or_insert(0) += pf.file_size;
                 }
                 if !pf.needed.is_empty() {
+                    if p.base_manifest != INVALID_MANIFEST_ID {
+                        written_files.push(name.to_owned());
+                    }
                     files.push(FileTask {
                         display: display_path(&pf.path),
                         path: pf.path,
@@ -1601,6 +1653,16 @@ impl<'a> ContentDownloader<'a> {
                 key: p.info.key,
                 files,
             });
+            if p.base_manifest != INVALID_MANIFEST_ID {
+                resume.set_pending(
+                    p.info.depot_id,
+                    PendingUpdate {
+                        from_manifest: p.base_manifest,
+                        to_manifest: p.info.manifest_id,
+                        written_files,
+                    },
+                );
+            }
             commits.push(DepotCommit {
                 depot_id: p.info.depot_id,
                 manifest_id: p.info.manifest_id,
@@ -1623,6 +1685,8 @@ impl<'a> ContentDownloader<'a> {
             }
         }
 
+        // Name every file the engine will write before it writes any of them.
+        resume.save()?;
         let stats = engine::run_with_pool(
             pool,
             tasks,
@@ -1642,6 +1706,7 @@ impl<'a> ContentDownloader<'a> {
             }
             depot_config.set_installed_manifest(c.depot_id, c.manifest_id);
             depot_config.save()?;
+            resume.clear(c.depot_id);
             println!(
                 "Depot {} - Downloaded {} bytes ({} bytes uncompressed)",
                 c.depot_id, s.compressed, s.uncompressed
@@ -1649,11 +1714,30 @@ impl<'a> ContentDownloader<'a> {
             total_c += s.compressed;
             total_u += s.uncompressed;
         }
+        resume.save()?;
         println!(
             "Total downloaded: {total_c} bytes ({total_u} bytes uncompressed) from {} depots",
             commits.len()
         );
         Ok(())
+    }
+}
+
+/// Pick the manifest the files on disk can be trusted to hold before downloading `target`.
+///
+/// A committed install wins. Otherwise an unfinished update to the same target is resumed from
+/// its starting manifest, returned with it; anything else trusts nothing.
+fn trusted_base(
+    installed: Option<u64>,
+    pending: Option<&PendingUpdate>,
+    target: u64,
+) -> (u64, Option<&PendingUpdate>) {
+    match (installed, pending) {
+        (Some(id), _) if id != INVALID_MANIFEST_ID => (id, None),
+        (_, Some(p)) if p.to_manifest == target && p.from_manifest != INVALID_MANIFEST_ID => {
+            (p.from_manifest, Some(p))
+        }
+        _ => (INVALID_MANIFEST_ID, None),
     }
 }
 
@@ -2274,5 +2358,26 @@ mod tests {
         assert_eq!(v["depots"][0]["remote_manifest"], "7238901667150908628");
         assert_eq!(v["depots"][1]["status"], "up-to-date");
         assert_eq!(v["depots"][1]["local_manifest"], "7238901667150908628");
+    }
+
+    #[test]
+    fn trusted_base_resumes_only_an_update_to_the_same_target() {
+        let pending = PendingUpdate {
+            from_manifest: 1,
+            to_manifest: 2,
+            written_files: vec!["a".into()],
+        };
+        let invalid = Some(INVALID_MANIFEST_ID);
+        assert_eq!(trusted_base(Some(7), Some(&pending), 2), (7, None));
+        assert_eq!(
+            trusted_base(invalid, Some(&pending), 2),
+            (1, Some(&pending))
+        );
+        assert_eq!(trusted_base(None, Some(&pending), 2), (1, Some(&pending)));
+        assert_eq!(
+            trusted_base(invalid, Some(&pending), 3),
+            (INVALID_MANIFEST_ID, None)
+        );
+        assert_eq!(trusted_base(invalid, None, 2), (INVALID_MANIFEST_ID, None));
     }
 }

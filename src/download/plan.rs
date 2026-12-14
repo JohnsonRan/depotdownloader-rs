@@ -252,6 +252,7 @@ pub fn plan_file_with_staging(
         staging_dir,
         file,
         old,
+        false,
         verify_all,
         verbose,
         staging_non_empty,
@@ -260,12 +261,17 @@ pub fn plan_file_with_staging(
 }
 
 /// Full planning entrypoint taking pre-probed [`VolumeInfo`] and staging directory hint.
+///
+/// `revalidate` marks a file that an interrupted run may have written: its contents are an
+/// unknown mix of `old` and `file`, so it is checked against `file` chunk by chunk. `old` then
+/// only supplies the previous executable flag.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_file_with_options(
     install_dir: &Path,
     staging_dir: &Path,
     file: &FileData,
     old: Option<&FileData>,
+    revalidate: bool,
     verify_all: bool,
     verbose: bool,
     staging_non_empty: bool,
@@ -349,10 +355,11 @@ pub fn plan_file_with_options(
         });
     }
 
-    if verbose && (verify_all || old.is_none()) {
+    if verbose && (verify_all || revalidate || old.is_none()) {
         println!("Validating {}", final_path.display());
     }
     let needed: Vec<ChunkData> = match old {
+        _ if revalidate => validate_in_place(&final_path, file)?,
         Some(prev) if prev.hash != file.hash => {
             update_from_old(&final_path, &staging_path, file, prev, vol)?
         }
@@ -625,6 +632,45 @@ mod tests {
         let (needed, contents) = plan(old, old, b"filedata1234", false);
         assert_eq!(needed, [8]);
         assert_eq!(&contents[..8], b"filedata");
+    }
+
+    /// Plan a file an interrupted run may have written, as a resumed update does.
+    fn plan_resumed(existing: &[u8], old: &[u8], target: &[u8]) -> (Vec<u64>, Vec<u8>) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let file = manifest_file(target);
+        fs::write(root.join(&file.name), existing).unwrap();
+        let previous = manifest_file(old);
+        let planned = plan_file_with_options(
+            root,
+            &root.join("staging"),
+            &file,
+            Some(&previous),
+            true,
+            false,
+            false,
+            true,
+            VolumeInfo::probe(root),
+        )
+        .unwrap();
+        let mut offsets: Vec<u64> = planned.needed.iter().map(|c| c.offset).collect();
+        offsets.sort_unstable();
+        (offsets, fs::read(planned.path).unwrap())
+    }
+
+    #[test]
+    fn resumed_update_keeps_chunks_the_interrupted_run_already_placed() {
+        // The interrupted run moved the reused chunks and stopped before the new one arrived.
+        let (needed, contents) = plan_resumed(b"filedata\0\0\0\0", b"datafile", b"filedata1234");
+        assert_eq!(needed, [8]);
+        assert_eq!(&contents[..8], b"filedata");
+    }
+
+    #[test]
+    fn resumed_file_with_unchanged_hash_is_still_checked() {
+        let target = b"datafile";
+        let (needed, _) = plan_resumed(b"data\0\0\0\0", target, target);
+        assert_eq!(needed, [4]);
     }
 
     fn create_test_symlink(target: &str, link: &Path) -> bool {

@@ -65,8 +65,10 @@ depotdownloader -app 730 -dir ./cs2 -check-updates -languages-only -language sch
   Use `-branch NAME` to choose a branch.
 - **Destination:** without `-dir`, files go under `depots/<depot>/<build>/`.
   Use a dedicated directory for `-dir`: updates can remove obsolete depot files.
-  Rerun the same command after an interruption. Use `-validate` to recheck files
-  even if the installed manifest has not changed.
+  Rerun the same command after an interruption. An interrupted update resumes from
+  `.DepotDownloader/resume.config` and rechecks only the files it changes or wrote;
+  an interrupted first download rechecks every file already on disk. Use `-validate`
+  to recheck files even if the installed manifest has not changed.
 - **File lists:** one path or `regex:` pattern per line, matched case-insensitively
   against paths with `/` separators. Use UTF-8 or BOM-marked UTF-16. Patterns use
   [Rust regex syntax](https://docs.rs/regex/latest/regex/#syntax), not .NET syntax.

@@ -70,6 +70,70 @@ impl DepotConfigStore {
     }
 }
 
+/// A depot update that started but has not been committed to `depot.config`.
+///
+/// Every file of `to_manifest` still holds its `from_manifest` contents, except the files
+/// whose contents differ between the two manifests and the files in `written_files`.
+#[derive(Clone, PartialEq, Message)]
+pub struct PendingUpdate {
+    #[prost(uint64, tag = "1")]
+    pub from_manifest: u64,
+    #[prost(uint64, tag = "2")]
+    pub to_manifest: u64,
+    #[prost(string, repeated, tag = "3")]
+    pub written_files: Vec<String>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct ResumeConfigProto {
+    #[prost(map = "uint32, message", tag = "1")]
+    pending: HashMap<u32, PendingUpdate>,
+}
+
+/// `.DepotDownloader/resume.config`: depot updates a previous run left unfinished.
+/// Upstream DepotDownloader does not read it.
+pub struct ResumeStore {
+    path: PathBuf,
+    data: ResumeConfigProto,
+}
+
+impl ResumeStore {
+    /// A missing or unreadable file loads as empty: losing it only costs a full validation.
+    pub fn load(path: PathBuf) -> Self {
+        let data = match load_proto(&path) {
+            Ok(d) => d.unwrap_or_default(),
+            Err(e) => {
+                eprintln!("Ignoring unreadable {}: {e}", path.display());
+                ResumeConfigProto::default()
+            }
+        };
+        ResumeStore { path, data }
+    }
+
+    pub fn pending(&self, depot_id: u32) -> Option<&PendingUpdate> {
+        self.data.pending.get(&depot_id)
+    }
+
+    pub fn set_pending(&mut self, depot_id: u32, update: PendingUpdate) {
+        self.data.pending.insert(depot_id, update);
+    }
+
+    pub fn clear(&mut self, depot_id: u32) {
+        self.data.pending.remove(&depot_id);
+    }
+
+    /// Write the store, deleting the file once no update is pending.
+    pub fn save(&self) -> Result<()> {
+        if !self.data.pending.is_empty() {
+            return save_proto(&self.path, &self.data);
+        }
+        match fs::remove_file(&self.path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Message)]
 struct AccountSettingsProto {
     #[prost(map = "string, int32", tag = "2")]
@@ -172,5 +236,34 @@ mod tests {
         assert_eq!(s2.installed_manifest(731), Some(42));
         assert_eq!(s2.installed_manifest(732), Some(u64::MAX));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn resume_store_roundtrip_and_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resume.config");
+        let update = PendingUpdate {
+            from_manifest: 1,
+            to_manifest: 2,
+            written_files: vec!["bin/game.exe".into()],
+        };
+        let mut s = ResumeStore::load(path.clone());
+        s.set_pending(731, update.clone());
+        s.save().unwrap();
+        let mut s2 = ResumeStore::load(path.clone());
+        assert_eq!(s2.pending(731), Some(&update));
+        assert_eq!(s2.pending(732), None);
+        s2.clear(731);
+        s2.save().unwrap();
+        assert!(!path.exists());
+        s2.save().unwrap();
+    }
+
+    #[test]
+    fn unreadable_resume_store_loads_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resume.config");
+        fs::write(&path, b"not deflate").unwrap();
+        assert_eq!(ResumeStore::load(path).pending(731), None);
     }
 }
