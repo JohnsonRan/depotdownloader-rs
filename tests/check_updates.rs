@@ -11,13 +11,15 @@ fn check_updates_rejects_incompatible_flags_before_login() {
     fs::write(&list_path, "readme.txt\n").unwrap();
     let list_arg = list_path.to_string_lossy().into_owned();
 
-    let cases: [(&[&str], &str); 6] = [
+    let cases: [(&[&str], &str); 8] = [
         (&["-app", "1007", "-check-updates", "-manifest-only"], "-manifest-only"),
         (&["-app", "1007", "-check-updates", "-validate"], "-validate"),
         (&["-app", "1007", "-check-updates", "-filelist", &list_arg], "-filelist"),
         (&["-app", "1007", "-check-updates", "-pubfile", "1"], "-pubfile"),
         (&["-app", "1007", "-check-updates", "-ugc", "1"], "-ugc"),
         (&["-app", "1007", "-languages-only", "-depot", "1004"], "-languages-only"),
+        (&["-app", "1007", "-language", "-check-updates"], "-language requires a value"),
+        (&["-app", "1007", "-dir", "-check-updates"], "-dir requires a value"),
     ];
 
     for (args, needle) in cases {

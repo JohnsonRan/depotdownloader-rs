@@ -82,6 +82,7 @@ async fn run(raw: Vec<String>) -> u8 {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let mut args = Args::new(raw);
+    arg!(args.validate());
     let debug = args.has("-debug");
     let json_output = args.has("-json");
     ui::set_status_to_stderr(json_output);
