@@ -56,7 +56,6 @@ const FLAG_OPTIONS: &[&str] = &[
     "debug",
     "h",
     "help",
-    "ipv6",
     "json",
     "languages-only",
     "lowviolence",
@@ -64,6 +63,7 @@ const FLAG_OPTIONS: &[&str] = &[
     "no-hedge",
     "no-mobile",
     "no-progress",
+    "prefer-ipv6",
     "qr",
     "remember-password",
     "use-lancache",
@@ -253,17 +253,17 @@ pub fn print_usage() {
     println!("  -validate                - include checksum verification of files already downloaded");
     println!("  -manifest-only           - downloads a human readable manifest for any depots that would be downloaded.");
     println!("  -cellid <#>              - the overridden CellID of the content server to download from.");
-    println!("  -max-downloads <#>       - maximum number of chunks to download concurrently. (default: 32).");
+    println!("  -max-downloads <#>       - maximum number of chunks to download concurrently. (default: auto, matching CDN pool capacity, 48 by default).");
     println!("  -loginid <#>             - a unique 32-bit integer Steam LogonID in decimal, required if running multiple instances of DepotDownloader concurrently.");
     println!("  -use-lancache            - forces downloads over the local network via a Lancache instance.");
     println!();
     println!("Download engine (Rust port extras):");
     println!("  -max-servers <#>         - CDN endpoints (server x IP) used at the same time. (default: 8)");
-    println!("  -max-per-server <#>      - concurrent requests per CDN endpoint. (default: 6)");
+    println!("  -max-per-server <#>      - base concurrent requests per CDN endpoint (scales up for fast endpoints unless set explicitly, default: 6)");
     println!("  -cdn <host[,host...]>    - only use these CDN hosts.");
     println!("  -no-hedge                - do not re-request slow chunks from a second CDN endpoint.");
-    println!("  -ipv6                    - also connect to CDN endpoints over IPv6.");
-    println!("  -threads <#>             - worker threads for decryption, decompression and writes. (default: logical CPUs, max 8)");
+    println!("  -prefer-ipv6             - prefer IPv6 CDN endpoints over IPv4 (default: OS preference).");
+    println!("  -threads <#>             - worker threads for decryption and decompression. (default: logical CPUs, max 16)");
     println!("  -no-progress             - print periodic status lines instead of a progress bar.");
     println!("  -verbose                 - print every validated and finished file.");
     println!("  -check-updates           - compare remote manifests against local depot.config without downloading (exit 0: up-to-date, 2: updates available, 1: error).");
@@ -325,5 +325,14 @@ mod tests {
     fn dashed_value_that_is_not_an_option_is_kept() {
         let mut a = args("-password -hunter2");
         assert_eq!(a.get_str("-password").as_deref(), Some("-hunter2"));
+    }
+
+    #[test]
+    fn prefer_ipv6_replaces_ipv6_flag() {
+        let mut a = args("-prefer-ipv6");
+        assert!(a.has("-prefer-ipv6"));
+        assert!(a.consumed.iter().all(|c| *c));
+        assert!(is_known_option("-prefer-ipv6"));
+        assert!(!is_known_option("-ipv6"));
     }
 }

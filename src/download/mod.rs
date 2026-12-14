@@ -2,6 +2,7 @@
 //! fetches manifests and drives the download engine.
 
 pub mod engine;
+pub mod fs_opt;
 pub mod plan;
 
 use std::collections::{HashMap, HashSet};
@@ -27,7 +28,7 @@ use crate::steam::kv::KeyValue;
 use crate::store::{AccountSettingsStore, DepotConfigStore};
 use crate::ui;
 use engine::{DepotTask, EngineConfig, FileTask};
-use plan::{display_path, join_manifest_path, plan_file};
+use plan::{display_path, join_manifest_path, plan_file_with_options};
 
 pub const INVALID_APP_ID: u32 = u32::MAX;
 pub const INVALID_DEPOT_ID: u32 = u32::MAX;
@@ -1337,22 +1338,49 @@ impl<'a> ContentDownloader<'a> {
         let plan_start = Instant::now();
         let mut tasks = Vec::with_capacity(prepared.len());
         let mut commits = Vec::with_capacity(prepared.len());
+        let mut required_bytes_by_dir: HashMap<PathBuf, u64> = HashMap::new();
         for (p, obsolete) in prepared.into_iter().zip(obsolete_per_depot) {
             let install_dir = &p.info.install_dir;
             let staging_dir = install_dir.join(CONFIG_DIR).join("staging");
-            for f in p.manifest.files.iter().filter(|f| f.is_dir()) {
-                fs::create_dir_all(join_manifest_path(install_dir, &f.name))?;
+            let vol_info = fs_opt::VolumeInfo::probe(install_dir);
+            tracing::debug!(
+                "depot {} install dir {} on {} (cluster={}B, reflink={}, sparse={}, fallocate={})",
+                p.info.depot_id,
+                install_dir.display(),
+                vol_info.fs_kind.as_str(),
+                vol_info.cluster_size,
+                vol_info.supports_reflink,
+                vol_info.supports_sparse,
+                vol_info.supports_fallocate,
+            );
+            let mut dirs: HashSet<PathBuf> = HashSet::new();
+            for f in &p.manifest.files {
+                if f.is_dir() {
+                    dirs.insert(join_manifest_path(install_dir, &f.name));
+                } else if let Some(parent) = join_manifest_path(install_dir, &f.name).parent() {
+                    dirs.insert(parent.to_path_buf());
+                }
             }
-            let parents: HashSet<PathBuf> = p
-                .manifest
-                .files
-                .iter()
-                .filter(|f| !f.is_dir())
-                .filter_map(|f| join_manifest_path(install_dir, &f.name).parent().map(Path::to_path_buf))
-                .collect();
-            for dir in parents {
-                fs::create_dir_all(dir)?;
+            let mut ancestors: HashSet<PathBuf> = HashSet::new();
+            for d in &dirs {
+                let mut cur = d.parent();
+                while let Some(parent) = cur {
+                    if !parent.starts_with(install_dir) || !ancestors.insert(parent.to_path_buf()) {
+                        break;
+                    }
+                    cur = parent.parent();
+                }
             }
+            for dir in dirs {
+                if !ancestors.contains(&dir) {
+                    fs::create_dir_all(dir)?;
+                }
+            }
+
+            let staging_non_empty = fs::read_dir(&staging_dir)
+                .ok()
+                .and_then(|mut it| it.next())
+                .is_some();
 
             let old_by_name: HashMap<&str, &FileData> = p
                 .previous
@@ -1371,18 +1399,36 @@ impl<'a> ContentDownloader<'a> {
                         } else {
                             old_by_name.get(f.name.as_str()).copied()
                         };
-                        plan_file(install_dir, &staging_dir, f, old, verify_all, verbose)
+                        plan_file_with_options(
+                            install_dir,
+                            &staging_dir,
+                            f,
+                            old,
+                            verify_all,
+                            verbose,
+                            staging_non_empty,
+                            vol_info,
+                        )
                     })
                     .collect()
             });
             let mut files = Vec::new();
             for r in planned {
                 let pf = r?;
+                if pf.lazy_create || pf.defer_create {
+                    *required_bytes_by_dir.entry(install_dir.to_path_buf()).or_insert(0) += pf.file_size;
+                }
                 if !pf.needed.is_empty() {
                     files.push(FileTask {
                         display: display_path(&pf.path),
                         path: pf.path,
                         chunks: pf.needed,
+                        lazy_create: pf.lazy_create,
+                        defer_create: pf.defer_create,
+                        file_size: pf.file_size,
+                        sequential_new: pf.sequential_new,
+                        set_executable: pf.set_executable,
+                        vol_info,
                     });
                 }
             }
@@ -1401,6 +1447,20 @@ impl<'a> ContentDownloader<'a> {
             });
         }
         tracing::debug!("planned files in {:?}", plan_start.elapsed());
+
+        for (dir, required) in required_bytes_by_dir {
+            if required > 0
+                && let Some(avail) = fs_opt::available_disk_space(&dir)
+                && avail < required
+            {
+                return Err(Error::other(format!(
+                    "Not enough free disk space in {}: need {}, available {}",
+                    dir.display(),
+                    ui::format_bytes(required),
+                    ui::format_bytes(avail)
+                )));
+            }
+        }
 
         let stats = engine::run_with_pool(pool, tasks, self.cfg.engine.clone(), cpu, self.cancel.clone()).await?;
 
@@ -1527,16 +1587,18 @@ async fn obtain_manifests(
         match pool.download(depot_ref, &path, None, Vec::new()).await {
             Ok((zip, endpoint)) => {
                 let key = depot.key;
-                let parsed = tokio::task::spawn_blocking(move || -> Result<DepotManifest> {
+                let dir_for_save = config_dir.clone();
+                let parsed = tokio::task::spawn_blocking(move || -> Result<(DepotManifest, Option<Error>)> {
                     let mut m = DepotManifest::from_cdn_zip(&zip)?;
                     m.decrypt_filenames(&key)?;
-                    Ok(m)
+                    let save_err = m.save_to_dir(&dir_for_save).err();
+                    Ok((m, save_err))
                 })
                 .await
                 .map_err(|e| Error::other(format!("manifest parse task failed: {e}")))?;
                 match parsed {
-                    Ok(m) => {
-                        if let Err(e) = m.save_to_dir(&config_dir) {
+                    Ok((m, save_err)) => {
+                        if let Some(e) = save_err {
                             println!("Warning: failed to cache manifest {}: {e}", depot.manifest_id);
                         }
                         return Ok((m, old, false));

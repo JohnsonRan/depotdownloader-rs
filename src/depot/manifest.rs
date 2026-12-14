@@ -8,9 +8,10 @@ use std::path::Path;
 use base64::Engine;
 use bytes::Bytes;
 use prost::Message;
+use rayon::prelude::*;
 use sha1::{Digest, Sha1};
 
-use super::crypto::{DepotKey, symmetric_decrypt_in_place};
+use super::crypto::{DepotCipher, DepotKey};
 use crate::error::{Error, Result};
 use crate::proto::{
     ContentManifestMetadata, ContentManifestPayload, ContentManifestSignature,
@@ -216,14 +217,30 @@ impl DepotManifest {
         if !self.filenames_encrypted {
             return Ok(());
         }
-        let mut scratch = Vec::with_capacity(256);
-        for file in &mut self.files {
-            file.name = decrypt_name(&file.name, key, &mut scratch)?;
-            if !file.link_target.is_empty() {
-                file.link_target = decrypt_name(&file.link_target, key, &mut scratch)?;
+        let cipher = DepotCipher::new(key);
+        if self.files.len() >= 1024 {
+            self.files
+                .par_iter_mut()
+                .try_for_each_init(DecryptScratch::default, |scratch, file| -> Result<()> {
+                    file.name = decrypt_name(&file.name, &cipher, scratch)?;
+                    if !file.link_target.is_empty() {
+                        file.link_target = decrypt_name(&file.link_target, &cipher, scratch)?;
+                    }
+                    Ok(())
+                })?;
+            self.files
+                .par_sort_by(|a, b| cmp_ignore_ascii_case(&a.name, &b.name));
+        } else {
+            let mut scratch = DecryptScratch::default();
+            for file in &mut self.files {
+                file.name = decrypt_name(&file.name, &cipher, &mut scratch)?;
+                if !file.link_target.is_empty() {
+                    file.link_target = decrypt_name(&file.link_target, &cipher, &mut scratch)?;
+                }
             }
+            self.files
+                .sort_by(|a, b| cmp_ignore_ascii_case(&a.name, &b.name));
         }
-        self.files.sort_by(|a, b| cmp_ignore_ascii_case(&a.name, &b.name));
         self.filenames_encrypted = false;
         Ok(())
     }
@@ -348,17 +365,27 @@ impl DepotManifest {
     }
 }
 
-fn decrypt_name(name: &str, key: &DepotKey, scratch: &mut Vec<u8>) -> Result<String> {
-    scratch.clear();
+#[derive(Default)]
+struct DecryptScratch {
+    buf: Vec<u8>,
+    compact: Vec<u8>,
+}
+
+fn decrypt_name(name: &str, cipher: &DepotCipher, scratch: &mut DecryptScratch) -> Result<String> {
+    scratch.buf.clear();
     // Steam wraps long names across lines; .NET's FromBase64String skips the whitespace.
     let decoded = if name.bytes().any(|b| b.is_ascii_whitespace()) {
-        let compact: Vec<u8> = name.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-        base64::engine::general_purpose::STANDARD.decode_vec(&compact, scratch)
+        scratch.compact.clear();
+        scratch
+            .compact
+            .extend(name.bytes().filter(|b| !b.is_ascii_whitespace()));
+        base64::engine::general_purpose::STANDARD.decode_vec(&scratch.compact, &mut scratch.buf)
     } else {
-        base64::engine::general_purpose::STANDARD.decode_vec(name.as_bytes(), scratch)
+        base64::engine::general_purpose::STANDARD.decode_vec(name.as_bytes(), &mut scratch.buf)
     };
     decoded.map_err(|e| Error::Corrupt(format!("failed to base64 decode filename: {e}")))?;
-    let plain = symmetric_decrypt_in_place(scratch, key)
+    let plain = cipher
+        .decrypt_in_place(&mut scratch.buf)
         .map_err(|_| Error::Corrupt("failed to decrypt filename (wrong depot key?)".into()))?;
     let len = plain.iter().rposition(|&b| b != 0).map_or(0, |p| p + 1);
     let s = String::from_utf8_lossy(&plain[..len]);
@@ -447,5 +474,59 @@ mod tests {
     fn time_format() {
         assert_eq!(format_unix_time(0), "01/01/1970 00:00:00");
         assert_eq!(format_unix_time(1_700_000_000), "11/14/2023 22:13:20");
+    }
+
+    #[test]
+    fn decrypt_filenames_seq_and_parallel() {
+        use aes::Aes256;
+        use aes::cipher::{Array, BlockCipherEncrypt, BlockModeEncrypt, KeyInit, KeyIvInit, block_padding::Pkcs7};
+
+        fn seal_name(plain: &str, key: &DepotKey, iv: [u8; 16]) -> String {
+            let mut bytes = plain.as_bytes().to_vec();
+            bytes.push(0);
+            let k = Array::from(*key);
+            let iv_arr = Array::from(iv);
+            let mut enc_iv = iv_arr;
+            Aes256::new(&k).encrypt_block(&mut enc_iv);
+            let mut buf = vec![0u8; bytes.len() + 16];
+            buf[..bytes.len()].copy_from_slice(&bytes);
+            let ct = cbc::Encryptor::<Aes256>::new(&k, &iv_arr)
+                .encrypt_padded::<Pkcs7>(&mut buf, bytes.len())
+                .unwrap();
+            let mut raw = enc_iv.to_vec();
+            raw.extend_from_slice(ct);
+            base64::engine::general_purpose::STANDARD.encode(raw)
+        }
+
+        let key = [21u8; 32];
+        for count in [3usize, 1100] {
+            let mut files = Vec::with_capacity(count);
+            for i in (0..count).rev() {
+                let name = format!("dir\\file_{i:04}.bin");
+                files.push(FileData {
+                    name: seal_name(&name, &key, [(i & 0xFF) as u8; 16]),
+                    name_hash: Bytes::new(),
+                    flags: 0,
+                    size: 0,
+                    hash: Bytes::new(),
+                    link_target: if i == 0 {
+                        seal_name("dir\\target.bin", &key, [9u8; 16])
+                    } else {
+                        String::new()
+                    },
+                    chunks: Vec::new(),
+                });
+            }
+            let mut m = DepotManifest {
+                filenames_encrypted: true,
+                files,
+                ..Default::default()
+            };
+            m.decrypt_filenames(&key).unwrap();
+            assert!(!m.filenames_encrypted);
+            assert_eq!(m.files[0].name, "dir/file_0000.bin");
+            assert_eq!(m.files[0].link_target, "dir/target.bin");
+            assert_eq!(m.files[count - 1].name, format!("dir/file_{:04}.bin", count - 1));
+        }
     }
 }

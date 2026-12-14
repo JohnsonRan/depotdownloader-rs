@@ -355,7 +355,9 @@ dependencies = [
  "hex",
  "hostname",
  "indicatif",
+ "libc",
  "liblzma",
+ "liblzma-sys",
  "mimalloc",
  "num_cpus",
  "parking_lot",
@@ -382,6 +384,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "windows-sys 0.61.2",
  "zip",
  "zstd",
 ]

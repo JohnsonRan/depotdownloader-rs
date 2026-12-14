@@ -21,7 +21,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const DEFAULT_LOGIN_ID: u32 = 0x534B32; // "SK2", as DepotDownloader uses
 const MAX_IO_WORKERS: usize = 4;
-const MAX_DEFAULT_CPU_THREADS: usize = 8;
+const MAX_DEFAULT_CPU_THREADS: usize = 16;
 const EXIT_UPDATES_AVAILABLE: u8 = 2;
 
 fn main() -> ExitCode {
@@ -145,14 +145,16 @@ async fn run(raw: Vec<String>) -> u8 {
     let max_downloads: Option<usize> = arg!(args.get("-max-downloads"));
     let login_id: Option<u32> = arg!(args.get("-loginid"));
     let max_servers: usize = arg!(args.get("-max-servers")).unwrap_or(8);
-    let per_server: usize = arg!(args.get("-max-per-server")).unwrap_or(6);
+    let per_server_arg: Option<usize> = arg!(args.get("-max-per-server"));
+    let per_server: usize = per_server_arg.unwrap_or(6);
+    let per_server_explicit = per_server_arg.is_some();
     let threads: usize = arg!(args.get("-threads")).unwrap_or_else(|| num_cpus::get().clamp(1, MAX_DEFAULT_CPU_THREADS));
     let only_hosts: Vec<String> = args
         .get_str("-cdn")
         .map(|s| s.split(',').map(|h| h.trim().to_string()).filter(|h| !h.is_empty()).collect())
         .unwrap_or_default();
     let hedge = !args.has("-no-hedge");
-    let ipv6 = args.has("-ipv6");
+    let prefer_ipv6 = args.has("-prefer-ipv6");
     let verbose = args.has("-verbose");
     let progress = !args.has("-no-progress") && std::io::stderr().is_terminal();
 
@@ -338,7 +340,9 @@ async fn run(raw: Vec<String>) -> u8 {
         });
     }
 
-    let concurrency = max_downloads.unwrap_or(32).max(1);
+    let concurrency = max_downloads
+        .unwrap_or_else(|| (max_servers.max(1) * per_server.max(1)).clamp(32, 64))
+        .max(1);
     let cfg = DownloadConfig {
         install_dir,
         file_filter,
@@ -358,7 +362,8 @@ async fn run(raw: Vec<String>) -> u8 {
         pool: PoolConfig {
             max_servers: max_servers.max(1),
             per_server: per_server.max(1),
-            ipv6,
+            per_server_explicit,
+            prefer_ipv6,
             lancache: lancache_ip.is_some(),
             hedge,
             only_hosts,

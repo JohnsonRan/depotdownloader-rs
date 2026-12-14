@@ -87,12 +87,15 @@ regex:^bin/x64/.*\.dll$
 
 ## Download settings
 
-`-max-downloads` limits concurrent chunk jobs (default 32). `-max-servers` limits
-active CDN endpoints (default 8); each resolved host/IP pair counts separately.
-`-max-per-server` controls concurrency per endpoint (default 6). Slow requests
-may be retried on a second endpoint before the first completes; `-no-hedge`
-disables this. `-threads` controls decryption, decompression and write workers.
-See `--help` for all options.
+`-max-downloads` limits concurrent chunk jobs (default: auto, matching CDN pool
+capacity, 48 by default). `-max-servers` limits active CDN endpoints (default 8);
+each resolved host/IP pair counts separately. `-max-per-server` sets the base
+concurrency per endpoint (default 6; fast endpoints scale up automatically unless
+set explicitly). `-prefer-ipv6` prefers IPv6 CDN endpoints over IPv4 (when omitted,
+OS DNS resolution order is preserved). Slow requests may be retried on a second
+endpoint before the first completes; `-no-hedge` disables this. `-threads` controls
+decryption and decompression workers (default: logical CPUs, max 16). See `--help`
+for all options.
 
 ## Tests
 

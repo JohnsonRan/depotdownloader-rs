@@ -9,14 +9,16 @@
 //! endpoint, and 403s trigger a CDN auth token request as in DepotDownloader.
 
 use std::collections::{HashMap, HashSet};
+use std::error::Error as StdError;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, OnceLock};
+use std::ops::{Deref, DerefMut};
+use std::sync::{Arc, OnceLock, Weak};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use futures::future::{Either, select};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use rustls_platform_verifier::BuilderVerifierExt;
 use tokio::sync::{Notify, OnceCell, Semaphore};
 
@@ -53,27 +55,162 @@ pub(crate) fn jittered_backoff(attempt: usize, base: Duration, max: Duration) ->
 pub struct PoolConfig {
     /// Endpoints used concurrently (host × IP pairs).
     pub max_servers: usize,
-    /// Concurrent requests per endpoint.
+    /// Base concurrent requests per endpoint.
     pub per_server: usize,
-    pub ipv6: bool,
+    /// Whether `-max-per-server` was explicitly specified (disables AIMD scaling above `per_server`).
+    pub per_server_explicit: bool,
+    /// Prefer IPv6 addresses before IPv4 when both are returned by DNS (default: OS order).
+    pub prefer_ipv6: bool,
     pub lancache: bool,
     pub hedge: bool,
     /// Restrict to these CDN host names (empty = all).
     pub only_hosts: Vec<String>,
 }
 
-#[derive(Default)]
+/// Bounded pool of reusable byte buffers to avoid repeated large heap/virtual-memory
+/// allocations across chunk downloads and decompressions.
+pub struct BufPool {
+    free: Mutex<Vec<Vec<u8>>>,
+    max_retained: usize,
+    max_buf_cap: usize,
+    trim_cap: usize,
+    hits: AtomicU64,
+    allocs: AtomicU64,
+}
+
+impl BufPool {
+    pub fn new(max_retained: usize, max_buf_cap: usize, trim_cap: usize) -> Arc<Self> {
+        Arc::new(Self {
+            free: Mutex::new(Vec::with_capacity(max_retained)),
+            max_retained,
+            max_buf_cap,
+            trim_cap,
+            hits: AtomicU64::new(0),
+            allocs: AtomicU64::new(0),
+        })
+    }
+
+    pub fn checkout(self: &Arc<Self>, min_cap: usize) -> PooledBuf {
+        let buf = if let Some(mut v) = self.free.lock().pop() {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            v.clear();
+            if v.capacity() < min_cap {
+                v.reserve(min_cap - v.capacity());
+            }
+            v
+        } else {
+            self.allocs.fetch_add(1, Ordering::Relaxed);
+            Vec::with_capacity(min_cap)
+        };
+        PooledBuf {
+            buf,
+            pool: Arc::clone(self),
+        }
+    }
+
+    pub fn stats(&self) -> (u64, u64) {
+        (self.hits.load(Ordering::Relaxed), self.allocs.load(Ordering::Relaxed))
+    }
+}
+
+/// A buffer checked out from [`BufPool`] that automatically returns on drop.
+pub struct PooledBuf {
+    buf: Vec<u8>,
+    pool: Arc<BufPool>,
+}
+
+impl PooledBuf {
+    pub fn as_vec_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.buf
+    }
+
+    pub fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+}
+
+impl Deref for PooledBuf {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+impl DerefMut for PooledBuf {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.buf
+    }
+}
+
+impl AsRef<[u8]> for PooledBuf {
+    fn as_ref(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+impl AsMut<[u8]> for PooledBuf {
+    fn as_mut(&mut self) -> &mut [u8] {
+        &mut self.buf
+    }
+}
+
+impl Drop for PooledBuf {
+    fn drop(&mut self) {
+        let mut buf = std::mem::take(&mut self.buf);
+        buf.clear();
+        if buf.capacity() == 0 {
+            return;
+        }
+        if buf.capacity() > self.pool.max_buf_cap {
+            buf.shrink_to(self.pool.trim_cap);
+        }
+        let mut free = self.pool.free.lock();
+        if free.len() < self.pool.max_retained {
+            free.push(buf);
+        }
+    }
+}
+
 struct EndpointState {
-    /// EWMA of seconds per MiB for a single request on this endpoint.
+    /// EWMA of time-to-first-byte (headers) in seconds.
+    ewma_ttfb_secs: f64,
+    /// EWMA of seconds per MiB for transfer throughput on this endpoint.
     ewma_secs_per_mib: f64,
     samples: u64,
+    /// AIMD per-endpoint concurrency limit.
+    limit: usize,
+    samples_since_bump: u32,
     consecutive_failures: u32,
     throttle_streak: u32,
     cooldowns: u32,
     cooldown_until: Option<Instant>,
     disabled: bool,
+    demoted: bool,
     /// Depots for which this endpoint answered 401/403 even with an auth token.
     forbidden_depots: HashSet<u32>,
+}
+
+impl EndpointState {
+    fn new(per_server: usize) -> Self {
+        Self {
+            ewma_ttfb_secs: 0.0,
+            ewma_secs_per_mib: 0.0,
+            samples: 0,
+            limit: per_server.max(1),
+            samples_since_bump: 0,
+            consecutive_failures: 0,
+            throttle_streak: 0,
+            cooldowns: 0,
+            cooldown_until: None,
+            disabled: false,
+            demoted: false,
+            forbidden_depots: HashSet::new(),
+        }
+    }
 }
 
 pub struct Endpoint {
@@ -82,7 +219,7 @@ pub struct Endpoint {
     pub vhost: String,
     pub addr: Option<SocketAddr>,
     pub https: bool,
-    per_server: usize,
+    pool_limit: usize,
     lancache: bool,
     client: OnceLock<std::result::Result<reqwest::Client, String>>,
     inflight: AtomicUsize,
@@ -102,7 +239,7 @@ impl Endpoint {
     fn client(&self) -> Result<&reqwest::Client> {
         self.client
             .get_or_init(|| {
-                build_client(&self.vhost, self.addr, self.per_server, self.lancache)
+                build_client(&self.vhost, self.addr, self.pool_limit, self.lancache)
                     .map_err(|e| e.to_string())
             })
             .as_ref()
@@ -120,15 +257,21 @@ type TokenCell = Arc<OnceCell<Option<String>>>;
 
 pub struct CdnPool {
     steam: Arc<SteamClient>,
-    endpoints: Vec<Arc<Endpoint>>,
+    endpoints: RwLock<Vec<Arc<Endpoint>>>,
     active: Mutex<Vec<usize>>,
     standby: Mutex<Vec<usize>>,
     slot_freed: Notify,
     cfg: PoolConfig,
+    max_limit: usize,
     proxy: Option<Proxy>,
     lancache: bool,
     tokens: Mutex<HashMap<(u32, String), TokenCell>>,
     hedges: Semaphore,
+    buf_pool: Arc<BufPool>,
+    baseline_secs_per_mib: AtomicU64,
+    baseline_ttfb_secs: AtomicU64,
+    completions: AtomicU64,
+    last_rotation: Mutex<Instant>,
 }
 
 /// A reserved request slot on an endpoint; frees the slot when dropped.
@@ -140,7 +283,7 @@ pub struct Slot {
 impl Drop for Slot {
     fn drop(&mut self) {
         self.endpoint.inflight.fetch_sub(1, Ordering::AcqRel);
-        self.pool.slot_freed.notify_waiters();
+        self.pool.slot_freed.notify_one();
     }
 }
 
@@ -152,7 +295,7 @@ pub struct DepotRef {
 }
 
 enum Outcome {
-    Ok(Vec<u8>),
+    Ok(PooledBuf),
     /// Retry elsewhere; the endpoint is not at fault.
     NotFound,
     Forbidden(u16),
@@ -210,19 +353,57 @@ fn build_client(host: &str, addr: Option<SocketAddr>, per_server: usize, lancach
     Ok(b.build()?)
 }
 
-async fn resolve(host: &str, port: u16, ipv6: bool) -> Vec<SocketAddr> {
-    match tokio::net::lookup_host((host, port)).await {
-        Ok(addrs) => {
-            let mut v: Vec<SocketAddr> = addrs.filter(|a| ipv6 || a.is_ipv4()).collect();
-            v.sort();
-            v.dedup();
-            v
+pub(crate) fn order_resolved_addrs(addrs: impl IntoIterator<Item = SocketAddr>, prefer_ipv6: bool) -> Vec<SocketAddr> {
+    let mut seen = HashSet::new();
+    let mut deduped = Vec::new();
+    for addr in addrs {
+        if seen.insert(addr) {
+            deduped.push(addr);
         }
+    }
+    if prefer_ipv6 {
+        let mut v6 = Vec::new();
+        let mut v4 = Vec::new();
+        for addr in deduped {
+            if addr.is_ipv6() {
+                v6.push(addr);
+            } else {
+                v4.push(addr);
+            }
+        }
+        v6.extend(v4);
+        v6
+    } else {
+        deduped
+    }
+}
+
+async fn resolve(host: &str, port: u16, prefer_ipv6: bool) -> Vec<SocketAddr> {
+    match tokio::net::lookup_host((host, port)).await {
+        Ok(addrs) => order_resolved_addrs(addrs, prefer_ipv6),
         Err(e) => {
             tracing::debug!("DNS lookup for {host} failed: {e}");
             Vec::new()
         }
     }
+}
+
+pub(crate) fn is_unreachable_error(err: &Error) -> bool {
+    let mut cur: Option<&(dyn StdError + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(ioe) = e.downcast_ref::<std::io::Error>()
+            && (matches!(
+                ioe.kind(),
+                std::io::ErrorKind::NetworkUnreachable
+                    | std::io::ErrorKind::HostUnreachable
+                    | std::io::ErrorKind::AddrNotAvailable
+            ) || matches!(ioe.raw_os_error(), Some(10051 | 10065 | 10049)))
+        {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
 }
 
 fn is_private(ip: IpAddr) -> bool {
@@ -236,7 +417,7 @@ fn is_private(ip: IpAddr) -> bool {
 
 /// True if `lancache.steamcontent.com` resolves to a private address (a local Lancache).
 pub async fn detect_lancache() -> Option<IpAddr> {
-    let addrs = resolve(LANCACHE_HOST, 80, true).await;
+    let addrs = resolve(LANCACHE_HOST, 80, false).await;
     addrs.into_iter().map(|a| a.ip()).find(|ip| is_private(*ip))
 }
 
@@ -280,19 +461,23 @@ impl CdnPool {
             return Err(Error::other("Failed to retrieve any download servers."));
         }
 
-        // Expand every server into one endpoint per IP, bounding DNS lookup concurrency.
+        // Resolve only enough servers up front to saturate active + warm standby,
+        // and resolve remaining hosts lazily in the background.
+        let initial_hosts = (cfg.max_servers.max(1) * 2).clamp(8, 20).min(eligible.len());
+        let rest_servers = eligible.split_off(initial_hosts);
+
         let lookups = eligible.iter().map(|s| {
             let port = if lancache_ip.is_some() { 80 } else if s.https { 443 } else { 80 };
             let host = s.vhost.clone();
-            let ipv6 = cfg.ipv6;
+            let prefer_ipv6 = cfg.prefer_ipv6;
             async move {
                 match lancache_ip {
                     Some(ip) => vec![SocketAddr::new(ip, 80)],
-                    None => resolve(&host, port, ipv6).await,
+                    None => resolve(&host, port, prefer_ipv6).await,
                 }
             }
         });
-        let resolved: Vec<Vec<SocketAddr>> = futures::stream::iter(lookups).buffered(8).collect().await;
+        let resolved: Vec<Vec<SocketAddr>> = futures::stream::iter(lookups).buffered(16).collect().await;
 
         // Interleave IPs across servers so the first N endpoints cover as many hosts as possible.
         let mut per_server: Vec<Vec<(CdnServerInfo, Option<SocketAddr>)>> = Vec::new();
@@ -316,6 +501,12 @@ impl CdnPool {
 
         // Fail fast if TLS verifier setup fails before spinning up endpoint slots.
         shared_tls_config(true)?;
+        let per_server_base = cfg.per_server.max(1);
+        let max_limit = if cfg.per_server_explicit {
+            per_server_base
+        } else {
+            (per_server_base * 2).min(16)
+        };
         let mut endpoints = Vec::with_capacity(ordered.len());
         for (id, (server, addr)) in ordered.into_iter().enumerate() {
             let https = server.https && lancache_ip.is_none();
@@ -325,124 +516,239 @@ impl CdnPool {
                 vhost: server.vhost.clone(),
                 addr,
                 https,
-                per_server: cfg.per_server,
+                pool_limit: max_limit,
                 lancache: lancache_ip.is_some(),
                 client: OnceLock::new(),
                 inflight: AtomicUsize::new(0),
                 bytes: AtomicU64::new(0),
                 requests: AtomicU64::new(0),
-                state: Mutex::new(EndpointState::default()),
+                state: Mutex::new(EndpointState::new(per_server_base)),
             }));
         }
 
         let max_servers = cfg.max_servers.max(1).min(endpoints.len());
         let active: Vec<usize> = (0..max_servers).collect();
         let standby: Vec<usize> = (max_servers..endpoints.len()).collect();
-        let hedge_budget = (cfg.per_server * max_servers / 4).max(2);
+        let hedge_budget = (per_server_base * max_servers / 4).max(2);
+        let buf_pool_cap = (max_servers * max_limit).clamp(32, 128);
 
         let pool = Arc::new(CdnPool {
             steam,
-            endpoints,
+            endpoints: RwLock::new(endpoints),
             active: Mutex::new(active),
             standby: Mutex::new(standby),
             slot_freed: Notify::new(),
             lancache: lancache_ip.is_some(),
             cfg,
+            max_limit,
             proxy,
             tokens: Mutex::new(HashMap::new()),
             hedges: Semaphore::new(hedge_budget),
+            buf_pool: BufPool::new(buf_pool_cap, 4 * 1024 * 1024, 2 * 1024 * 1024),
+            baseline_secs_per_mib: AtomicU64::new(0.5_f64.to_bits()),
+            baseline_ttfb_secs: AtomicU64::new(0.05_f64.to_bits()),
+            completions: AtomicU64::new(0),
+            last_rotation: Mutex::new(Instant::now()),
         });
+
+        if !rest_servers.is_empty() {
+            let weak: Weak<CdnPool> = Arc::downgrade(&pool);
+            let prefer_ipv6 = pool.cfg.prefer_ipv6;
+            tokio::spawn(async move {
+                let lookups = rest_servers.into_iter().map(|s| async move {
+                    let port = if lancache_ip.is_some() { 80 } else if s.https { 443 } else { 80 };
+                    let addrs = match lancache_ip {
+                        Some(ip) => vec![SocketAddr::new(ip, 80)],
+                        None => resolve(&s.vhost, port, prefer_ipv6).await,
+                    };
+                    (s, addrs)
+                });
+                let mut stream = futures::stream::iter(lookups).buffered(8);
+                while let Some((server, addrs)) = stream.next().await {
+                    let Some(pool) = weak.upgrade() else {
+                        break;
+                    };
+                    let https = server.https && lancache_ip.is_none();
+                    let items: Vec<Option<SocketAddr>> = if addrs.is_empty() {
+                        vec![None]
+                    } else {
+                        addrs.into_iter().map(Some).collect()
+                    };
+                    let mut new_ids = Vec::with_capacity(items.len());
+                    {
+                        let mut eps = pool.endpoints.write();
+                        for addr in items {
+                            let id = eps.len();
+                            eps.push(Arc::new(Endpoint {
+                                id,
+                                host: server.host.clone(),
+                                vhost: server.vhost.clone(),
+                                addr,
+                                https,
+                                pool_limit: max_limit,
+                                lancache: lancache_ip.is_some(),
+                                client: OnceLock::new(),
+                                inflight: AtomicUsize::new(0),
+                                bytes: AtomicU64::new(0),
+                                requests: AtomicU64::new(0),
+                                state: Mutex::new(EndpointState::new(per_server_base)),
+                            }));
+                            new_ids.push(id);
+                        }
+                    }
+                    {
+                        pool.standby.lock().extend(new_ids);
+                    }
+                    pool.promote_standby();
+                }
+            });
+        }
+
         Ok(pool)
     }
 
-    pub fn endpoints(&self) -> &[Arc<Endpoint>] {
-        &self.endpoints
+    pub fn endpoints(&self) -> Vec<Arc<Endpoint>> {
+        self.endpoints.read().clone()
+    }
+
+    fn endpoint(&self, id: usize) -> Arc<Endpoint> {
+        self.endpoints.read()[id].clone()
+    }
+
+    pub fn buf_pool_stats(&self) -> (u64, u64) {
+        self.buf_pool.stats()
     }
 
     pub fn active_endpoints(&self) -> Vec<Arc<Endpoint>> {
-        self.active.lock().iter().map(|&i| self.endpoints[i].clone()).collect()
+        let eps = self.endpoints.read();
+        self.active.lock().iter().map(|&i| eps[i].clone()).collect()
     }
 
     /// Total request capacity of the active endpoints.
     pub fn capacity(&self) -> usize {
-        self.active.lock().len() * self.cfg.per_server
+        let eps = self.endpoints.read();
+        let active = self.active.lock();
+        active.iter().map(|&i| eps[i].state.lock().limit).sum()
     }
 
     fn baseline_secs_per_mib(&self) -> f64 {
-        let mut known: Vec<f64> = self
-            .endpoints
-            .iter()
-            .filter_map(|e| {
-                let s = e.state.lock();
-                (s.samples > 0).then_some(s.ewma_secs_per_mib)
-            })
-            .collect();
-        if known.is_empty() {
-            return 0.5;
+        f64::from_bits(self.baseline_secs_per_mib.load(Ordering::Relaxed))
+    }
+
+    fn baseline_ttfb_secs(&self) -> f64 {
+        f64::from_bits(self.baseline_ttfb_secs.load(Ordering::Relaxed))
+    }
+
+    fn recompute_baselines(&self) {
+        let mut mib_samples = Vec::new();
+        let mut ttfb_samples = Vec::new();
+        {
+            let eps = self.endpoints.read();
+            let active = self.active.lock();
+            mib_samples.reserve(active.len());
+            ttfb_samples.reserve(active.len());
+            for &i in &*active {
+                let s = eps[i].state.lock();
+                if s.samples > 0 {
+                    mib_samples.push(s.ewma_secs_per_mib);
+                    ttfb_samples.push(s.ewma_ttfb_secs);
+                }
+            }
         }
-        known.sort_by(|a, b| a.total_cmp(b));
-        known[known.len() / 2]
+        if !mib_samples.is_empty() {
+            mib_samples.sort_by(|a, b| a.total_cmp(b));
+            ttfb_samples.sort_by(|a, b| a.total_cmp(b));
+            self.baseline_secs_per_mib
+                .store(mib_samples[mib_samples.len() / 2].to_bits(), Ordering::Relaxed);
+            self.baseline_ttfb_secs
+                .store(ttfb_samples[ttfb_samples.len() / 2].to_bits(), Ordering::Relaxed);
+        }
     }
 
     /// Pick the endpoint with the lowest expected completion time and reserve a slot on it.
-    fn try_pick(self: &Arc<Self>, exclude: &[usize], depot_id: u32) -> Option<Slot> {
+    fn try_pick(self: &Arc<Self>, exclude: &[usize], depot_id: u32, expected_len: Option<u64>) -> Option<Slot> {
         let now = Instant::now();
-        let baseline = self.baseline_secs_per_mib();
-        let active = self.active.lock().clone();
-        let mut best: Option<(f64, &Arc<Endpoint>)> = None;
-        for &i in &active {
-            let ep = &self.endpoints[i];
-            if exclude.contains(&i) {
-                continue;
-            }
-            let score = {
-                let s = ep.state.lock();
-                if s.disabled || s.forbidden_depots.contains(&depot_id) {
+        let baseline_mib = self.baseline_secs_per_mib();
+        let baseline_ttfb = self.baseline_ttfb_secs();
+        let size_mib = expected_len.unwrap_or(1 << 20).max(64 * 1024) as f64 / REFERENCE_SIZE;
+
+        let picked = {
+            let eps = self.endpoints.read();
+            let active = self.active.lock();
+            let mut best: Option<(f64, &Arc<Endpoint>, usize)> = None;
+            for &i in &*active {
+                if exclude.contains(&i) {
                     continue;
                 }
-                if s.cooldown_until.is_some_and(|t| t > now) {
-                    continue;
+                let ep = &eps[i];
+                let (score, limit) = {
+                    let s = ep.state.lock();
+                    if s.disabled || s.forbidden_depots.contains(&depot_id) {
+                        continue;
+                    }
+                    if s.cooldown_until.is_some_and(|t| t > now) {
+                        continue;
+                    }
+                    let inflight = ep.inflight.load(Ordering::Acquire);
+                    if inflight >= s.limit {
+                        continue;
+                    }
+                    // Unmeasured endpoints look slightly better than average so they get explored.
+                    let (ttfb, speed) = if s.samples == 0 {
+                        (baseline_ttfb * 0.8, baseline_mib * 0.8)
+                    } else {
+                        (s.ewma_ttfb_secs, s.ewma_secs_per_mib)
+                    };
+                    let score = (ttfb + speed * size_mib) * (inflight + 1) as f64;
+                    (score, s.limit)
+                };
+                if best.is_none_or(|(b, _, _)| score < b) {
+                    best = Some((score, ep, limit));
                 }
-                // Unmeasured endpoints look slightly better than average so they get explored.
-                let speed = if s.samples == 0 { baseline * 0.8 } else { s.ewma_secs_per_mib };
-                speed * (ep.inflight.load(Ordering::Acquire) + 1) as f64
-            };
-            if ep.inflight.load(Ordering::Acquire) >= self.cfg.per_server {
-                continue;
             }
-            if best.is_none_or(|(b, _)| score < b) {
-                best = Some((score, ep));
-            }
-        }
-        let (_, ep) = best?;
+            best.map(|(_, ep, limit)| (ep.clone(), limit))
+        };
+
+        let (ep, limit) = picked?;
         // Reserve; another task may have raced us to the last slot.
         let prev = ep.inflight.fetch_add(1, Ordering::AcqRel);
-        if prev >= self.cfg.per_server {
+        if prev >= limit {
             ep.inflight.fetch_sub(1, Ordering::AcqRel);
             return None;
         }
         Some(Slot {
             pool: self.clone(),
-            endpoint: ep.clone(),
+            endpoint: ep,
         })
     }
 
     /// Whether any active endpoint could serve `depot_id`, ignoring `exclude`.
     fn has_candidates(&self, exclude: &[usize], depot_id: u32) -> bool {
+        let eps = self.endpoints.read();
         self.active.lock().iter().any(|&i| {
             if exclude.contains(&i) {
                 return false;
             }
-            let s = self.endpoints[i].state.lock();
+            let s = eps[i].state.lock();
             !s.disabled && !s.forbidden_depots.contains(&depot_id)
         })
     }
 
     /// Wait for a free slot. Returns `None` when no endpoint outside `exclude` can serve the depot.
-    pub async fn acquire(self: &Arc<Self>, exclude: &[usize], depot_id: u32) -> Option<Slot> {
+    pub async fn acquire(
+        self: &Arc<Self>,
+        exclude: &[usize],
+        depot_id: u32,
+        expected_len: Option<u64>,
+    ) -> Option<Slot> {
+        let wait = if exclude.is_empty() {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_millis(100)
+        };
         loop {
             let notified = self.slot_freed.notified();
-            if let Some(slot) = self.try_pick(exclude, depot_id) {
+            if let Some(slot) = self.try_pick(exclude, depot_id, expected_len) {
                 return Some(slot);
             }
             if !self.has_candidates(exclude, depot_id) {
@@ -453,45 +759,163 @@ impl CdnPool {
                 continue;
             }
             // Also wake periodically so cooldowns can expire.
-            let _ = tokio::time::timeout(Duration::from_millis(250), notified).await;
+            let _ = tokio::time::timeout(wait, notified).await;
         }
     }
 
     fn promote_standby(&self) {
-        let mut active = self.active.lock();
-        let mut standby = self.standby.lock();
-        active.retain(|&i| !self.endpoints[i].state.lock().disabled);
-        while active.len() < self.cfg.max_servers.max(1) {
-            let Some(next) = (!standby.is_empty()).then(|| standby.remove(0)) else { break };
-            tracing::debug!("activating standby CDN endpoint {}", self.endpoints[next].label());
-            active.push(next);
+        let promoted = {
+            let eps = self.endpoints.read();
+            let mut active = self.active.lock();
+            let mut standby = self.standby.lock();
+            active.retain(|&i| !eps[i].state.lock().disabled);
+            let mut any = false;
+            while active.len() < self.cfg.max_servers.max(1) {
+                let Some(pos) = standby.iter().position(|&i| !eps[i].state.lock().disabled) else {
+                    break;
+                };
+                let next = standby.remove(pos);
+                tracing::debug!("activating standby CDN endpoint {}", eps[next].label());
+                active.push(next);
+                any = true;
+            }
+            any
+        };
+        if promoted {
+            self.slot_freed.notify_waiters();
         }
     }
 
-    fn record_success(&self, ep: &Endpoint, size: usize, elapsed: Duration) {
-        ep.bytes.fetch_add(size as u64, Ordering::Relaxed);
-        ep.requests.fetch_add(1, Ordering::Relaxed);
-        let norm = elapsed.as_secs_f64() * REFERENCE_SIZE / (size.max(64 * 1024) as f64);
-        let mut s = ep.state.lock();
-        s.ewma_secs_per_mib = if s.samples == 0 {
-            norm
-        } else {
-            s.ewma_secs_per_mib * (1.0 - EWMA_ALPHA) + norm * EWMA_ALPHA
+    fn maybe_rotate_slow(&self) {
+        {
+            let mut last = self.last_rotation.lock();
+            if last.elapsed() < Duration::from_secs(4) {
+                return;
+            }
+            *last = Instant::now();
+        }
+
+        let rotated = {
+            let eps = self.endpoints.read();
+            let mut active = self.active.lock();
+            let mut standby = self.standby.lock();
+
+            let Some(standby_pos) = standby.iter().position(|&i| {
+                let s = eps[i].state.lock();
+                !s.disabled && s.samples == 0 && s.cooldown_until.is_none()
+            }) else {
+                return;
+            };
+
+            let mut measured: Vec<f64> = Vec::with_capacity(active.len());
+            let mut slowest: Option<(usize, f64)> = None;
+            for (pos, &id) in active.iter().enumerate() {
+                let s = eps[id].state.lock();
+                if s.samples >= 4 {
+                    measured.push(s.ewma_secs_per_mib);
+                    if s.samples >= 6 && !s.demoted && slowest.is_none_or(|(_, max_s)| s.ewma_secs_per_mib > max_s) {
+                        slowest = Some((pos, s.ewma_secs_per_mib));
+                    }
+                }
+            }
+            if measured.len() < 4 {
+                return;
+            }
+            measured.sort_by(|a, b| a.total_cmp(b));
+            let median = measured[measured.len() / 2];
+
+            let Some((slow_pos, slow_speed)) = slowest else {
+                return;
+            };
+            if slow_speed <= median * 3.0 || slow_speed <= 0.5 {
+                return;
+            }
+
+            let slow_id = active.remove(slow_pos);
+            eps[slow_id].state.lock().demoted = true;
+            let next_id = standby.remove(standby_pos);
+            standby.push(slow_id);
+            active.push(next_id);
+            tracing::debug!(
+                "rotating slow CDN endpoint {} ({slow_speed:.2}s/MiB vs median {median:.2}s/MiB) -> {}",
+                eps[slow_id].label(),
+                eps[next_id].label()
+            );
+            true
         };
-        s.samples += 1;
-        s.consecutive_failures = 0;
-        s.throttle_streak = 0;
-        s.cooldowns = 0;
+
+        if rotated {
+            self.slot_freed.notify_waiters();
+        }
     }
 
-    fn record_failure(&self, ep: &Endpoint, err: &str) {
+    fn record_success(&self, ep: &Endpoint, size: usize, ttfb: Duration, elapsed: Duration) {
+        ep.bytes.fetch_add(size as u64, Ordering::Relaxed);
+        ep.requests.fetch_add(1, Ordering::Relaxed);
+        let baseline = self.baseline_secs_per_mib();
+        let total_secs = elapsed.as_secs_f64().max(0.000_1);
+        let ttfb_secs = ttfb.as_secs_f64();
+        let body_secs = elapsed.saturating_sub(ttfb).as_secs_f64().max(0.000_1);
+        let bw_secs = if size >= 256 * 1024 {
+            body_secs.max(total_secs * 0.3)
+        } else {
+            total_secs
+        };
+        let norm = bw_secs * REFERENCE_SIZE / (size.max(16 * 1024) as f64);
+        let alpha_bw = if size >= 64 * 1024 {
+            EWMA_ALPHA
+        } else {
+            0.05 * (size as f64 / 65_536.0)
+        };
+        let inflight = ep.inflight.load(Ordering::Relaxed);
+
+        {
+            let mut s = ep.state.lock();
+            if s.samples == 0 {
+                s.ewma_ttfb_secs = ttfb_secs;
+                s.ewma_secs_per_mib = if size >= 64 * 1024 {
+                    norm
+                } else {
+                    baseline.min(norm).max(0.05)
+                };
+            } else {
+                s.ewma_ttfb_secs = s.ewma_ttfb_secs * (1.0 - EWMA_ALPHA) + ttfb_secs * EWMA_ALPHA;
+                s.ewma_secs_per_mib = s.ewma_secs_per_mib * (1.0 - alpha_bw) + norm * alpha_bw;
+            }
+            s.samples += 1;
+            s.consecutive_failures = 0;
+            s.throttle_streak = 0;
+            s.cooldowns = 0;
+            if s.limit < self.max_limit && s.ewma_secs_per_mib <= baseline * 1.15 && inflight + 1 >= s.limit {
+                s.samples_since_bump += 1;
+                if s.samples_since_bump >= 8 {
+                    s.limit += 1;
+                    s.samples_since_bump = 0;
+                }
+            } else {
+                s.samples_since_bump = 0;
+            }
+        }
+
+        let n = self.completions.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_multiple_of(16) {
+            self.recompute_baselines();
+        }
+        self.maybe_rotate_slow();
+    }
+
+    fn record_failure(&self, ep: &Endpoint, err: &str, unreachable: bool) {
         let disable = {
             let mut s = ep.state.lock();
+            s.limit = s.limit.saturating_sub(1).max(1);
+            s.samples_since_bump = 0;
             s.consecutive_failures += 1;
             // Penalise the speed estimate so the scheduler backs off right away.
             s.ewma_secs_per_mib = (s.ewma_secs_per_mib.max(0.5)) * 2.0;
             s.samples = s.samples.max(1);
-            if s.consecutive_failures >= 3 {
+            if unreachable {
+                s.disabled = true;
+            } else if s.consecutive_failures >= 3 {
                 s.cooldowns += 1;
                 s.consecutive_failures = 0;
                 if s.cooldowns >= 5 {
@@ -505,24 +929,27 @@ impl CdnPool {
             s.disabled
         };
         if disable {
-            eprintln!("Disabling CDN endpoint {} after repeated failures ({err})", ep.label());
+            eprintln!("Disabling CDN endpoint {} after failure ({err})", ep.label());
             self.promote_standby();
         }
     }
 
     fn record_throttled(&self, ep: &Endpoint) {
         let mut s = ep.state.lock();
+        s.limit = (s.limit / 2).max(1);
+        s.samples_since_bump = 0;
         s.throttle_streak = s.throttle_streak.saturating_add(1);
         let secs = (5u64 << s.throttle_streak.min(4)).min(60);
         s.cooldown_until = Some(Instant::now() + Duration::from_secs(secs));
         s.ewma_secs_per_mib = s.ewma_secs_per_mib.max(0.5) * 1.5;
-        tracing::debug!("throttled {}; cooling down for {secs}s", ep.label());
+        tracing::debug!("throttled {}; cooling down for {secs}s (limit={})", ep.label(), s.limit);
     }
 
     /// The penalty applied when a chunk from this endpoint fails verification.
     pub fn report_corrupt(&self, endpoint_id: usize) {
-        if let Some(ep) = self.endpoints.get(endpoint_id) {
-            self.record_failure(ep, "corrupt chunk");
+        let ep = self.endpoints.read().get(endpoint_id).cloned();
+        if let Some(ep) = ep {
+            self.record_failure(&ep, "corrupt chunk", false);
         }
     }
 
@@ -586,28 +1013,38 @@ impl CdnPool {
         }
     }
 
-    async fn get_once(&self, ep: &Endpoint, path: &str, token: Option<&str>, expected_len: Option<u64>) -> Outcome {
+    async fn get_once(&self, ep: &Endpoint, path: &str, token: Option<&str>, expected_len: Option<u64>) -> (Duration, Outcome) {
         let client = match ep.client() {
             Ok(c) => c,
-            Err(e) => return Outcome::Failed(e),
+            Err(e) => return (Duration::ZERO, Outcome::Failed(e)),
         };
         let url = self.url(ep, path, token);
+        let send_start = Instant::now();
         let req = client.get(&url);
         let resp = match tokio::time::timeout(REQUEST_TIMEOUT, req.send()).await {
-            Err(_) => return Outcome::Failed(Error::Timeout(format!("{} did not respond", ep.label()))),
-            Ok(Err(e)) => return Outcome::Failed(Error::Http(e)),
+            Err(_) => {
+                return (
+                    send_start.elapsed(),
+                    Outcome::Failed(Error::Timeout(format!("{} did not respond", ep.label()))),
+                );
+            }
+            Ok(Err(e)) => return (send_start.elapsed(), Outcome::Failed(Error::Http(e))),
             Ok(Ok(r)) => r,
         };
+        let ttfb = send_start.elapsed();
         let status = resp.status().as_u16();
         match status {
             200..=299 => {}
-            404 => return Outcome::NotFound,
-            401 | 403 => return Outcome::Forbidden(status),
+            404 => return (ttfb, Outcome::NotFound),
+            401 | 403 => return (ttfb, Outcome::Forbidden(status)),
             _ => {
-                return Outcome::Failed(Error::HttpStatus {
-                    status,
-                    host: ep.label(),
-                });
+                return (
+                    ttfb,
+                    Outcome::Failed(Error::HttpStatus {
+                        status,
+                        host: ep.label(),
+                    }),
+                );
             }
         }
 
@@ -616,50 +1053,69 @@ impl CdnPool {
             && exp > 0
             && cl != exp
         {
-            return Outcome::Failed(Error::Corrupt(format!(
-                "Content-Length mismatch from {} (was {cl}, should be {exp})",
-                ep.label()
-            )));
+            return (
+                ttfb,
+                Outcome::Failed(Error::Corrupt(format!(
+                    "Content-Length mismatch from {} (was {cl}, should be {exp})",
+                    ep.label()
+                ))),
+            );
         }
         let cap = content_len
             .or(expected_len)
             .unwrap_or(64 * 1024)
             .min(16 * 1024 * 1024) as usize;
+        let mut pooled = self.buf_pool.checkout(cap);
         let body = async {
             let mut resp = resp;
-            let mut buf = Vec::with_capacity(cap);
+            let buf = pooled.as_vec_mut();
             while let Some(part) = resp.chunk().await? {
                 buf.extend_from_slice(&part);
             }
-            Ok::<_, reqwest::Error>(buf)
+            Ok::<_, reqwest::Error>(())
         };
-        let data = match tokio::time::timeout(BODY_TIMEOUT, body).await {
-            Err(_) => return Outcome::Failed(Error::Timeout(format!("body from {}", ep.label()))),
-            Ok(Err(e)) => return Outcome::Failed(Error::Http(e)),
-            Ok(Ok(d)) => d,
-        };
-        if let Some(cl) = content_len
-            && data.len() as u64 != cl
-        {
-            return Outcome::Failed(Error::Corrupt(format!(
-                "length mismatch from {} (got {}, expected {cl})",
-                ep.label(),
-                data.len()
-            )));
+        match tokio::time::timeout(BODY_TIMEOUT, body).await {
+            Err(_) => {
+                return (
+                    ttfb,
+                    Outcome::Failed(Error::Timeout(format!("body from {}", ep.label()))),
+                );
+            }
+            Ok(Err(e)) => return (ttfb, Outcome::Failed(Error::Http(e))),
+            Ok(Ok(())) => {}
         }
-        Outcome::Ok(data)
+        if let Some(cl) = content_len
+            && pooled.len() as u64 != cl
+        {
+            return (
+                ttfb,
+                Outcome::Failed(Error::Corrupt(format!(
+                    "length mismatch from {} (got {}, expected {cl})",
+                    ep.label(),
+                    pooled.len()
+                ))),
+            );
+        }
+        (ttfb, Outcome::Ok(pooled))
     }
 
     /// One request on a reserved slot, including the 403 → auth token → retry dance.
-    async fn fetch_on(self: &Arc<Self>, slot: Slot, depot: DepotRef, path: &str, expected_len: Option<u64>) -> (usize, Result<Vec<u8>, Outcome>) {
+    async fn fetch_on(
+        self: &Arc<Self>,
+        slot: Slot,
+        depot: DepotRef,
+        path: &str,
+        expected_len: Option<u64>,
+    ) -> (usize, Result<PooledBuf, Outcome>) {
         let ep = slot.endpoint.clone();
         let mut token = self.cached_token(depot, &ep.host);
         let mut tried_token = false;
         loop {
             let start = Instant::now();
-            match self.get_once(&ep, path, token.as_deref(), expected_len).await {
+            let (ttfb, outcome) = self.get_once(&ep, path, token.as_deref(), expected_len).await;
+            match outcome {
                 Outcome::Ok(data) => {
-                    self.record_success(&ep, data.len(), start.elapsed());
+                    self.record_success(&ep, data.len(), ttfb, start.elapsed());
                     drop(slot);
                     return (ep.id, Ok(data));
                 }
@@ -683,19 +1139,41 @@ impl CdnPool {
         }
     }
 
-    fn hedge_delay(&self, expected_len: Option<u64>) -> Duration {
+    fn hedge_delay(&self, expected_len: Option<u64>, tail_mode: bool) -> Duration {
         let size = expected_len.unwrap_or(1 << 20).max(64 * 1024) as f64;
-        let typical = self.baseline_secs_per_mib() * size / REFERENCE_SIZE;
-        Duration::from_secs_f64((typical * 4.0).clamp(1.5, 20.0))
+        let typical = self.baseline_ttfb_secs() + self.baseline_secs_per_mib() * size / REFERENCE_SIZE;
+        if tail_mode {
+            Duration::from_secs_f64((typical * 1.5).clamp(0.15, 3.0))
+        } else {
+            Duration::from_secs_f64((typical * 3.0).clamp(0.4, 15.0))
+        }
     }
 
-    /// Download `path` with retries across endpoints. Returns the data and the endpoint id.
-    pub async fn download(self: &Arc<Self>, depot: DepotRef, path: &str, expected_len: Option<u64>, mut exclude: Vec<usize>) -> Result<(Vec<u8>, usize)> {
+    /// Download `path` with retries across endpoints. Returns the pooled buffer and endpoint id.
+    pub async fn download(
+        self: &Arc<Self>,
+        depot: DepotRef,
+        path: &str,
+        expected_len: Option<u64>,
+        exclude: Vec<usize>,
+    ) -> Result<(PooledBuf, usize)> {
+        self.download_chunk(depot, path, expected_len, exclude, false).await
+    }
+
+    /// Download `path` with retries across endpoints, allowing shorter hedge delays near the tail.
+    pub async fn download_chunk(
+        self: &Arc<Self>,
+        depot: DepotRef,
+        path: &str,
+        expected_len: Option<u64>,
+        mut exclude: Vec<usize>,
+        tail_mode: bool,
+    ) -> Result<(PooledBuf, usize)> {
         let mut last_err: Option<Error> = None;
         let mut not_found = 0usize;
         let mut cycles = 0usize;
         for attempt in 0..MAX_ATTEMPTS {
-            let Some(slot) = self.acquire(&exclude, depot.depot_id).await else {
+            let Some(slot) = self.acquire(&exclude, depot.depot_id, expected_len).await else {
                 if !exclude.is_empty() && attempt + 1 < MAX_ATTEMPTS {
                     // Every endpoint was tried; give them all another chance after backing off.
                     exclude.clear();
@@ -712,7 +1190,7 @@ impl CdnPool {
             let started = Instant::now();
             let primary = Box::pin(self.fetch_on(slot, depot, path, expected_len));
             let result = if self.cfg.hedge {
-                let delay = Box::pin(tokio::time::sleep(self.hedge_delay(expected_len)));
+                let delay = Box::pin(tokio::time::sleep(self.hedge_delay(expected_len, tail_mode)));
                 match select(primary, delay).await {
                     Either::Left((r, _)) => r,
                     Either::Right(((), primary)) => {
@@ -725,7 +1203,7 @@ impl CdnPool {
             };
 
             let (ep_id, outcome) = result;
-            let ep = self.endpoints[ep_id].clone();
+            let ep = self.endpoint(ep_id);
             let err = match outcome {
                 Ok(data) => return Ok((data, ep_id)),
                 Err(err) => err,
@@ -768,7 +1246,7 @@ impl CdnPool {
                 ep.state.lock().forbidden_depots.insert(depot_id);
             }
             Outcome::Failed(e) if matches!(e.http_status(), Some(429 | 503)) => self.record_throttled(ep),
-            Outcome::Failed(e) => self.record_failure(ep, &e.to_string()),
+            Outcome::Failed(e) => self.record_failure(ep, &e.to_string(), is_unreachable_error(e)),
             Outcome::NotFound | Outcome::Ok(_) => {}
         }
     }
@@ -788,26 +1266,26 @@ impl CdnPool {
     }
 
     /// The primary request is slow: race it against a different endpoint if one is idle.
-    async fn hedge<F>(self: &Arc<Self>, primary: F, h: Hedge<'_>, exclude: &[usize]) -> (usize, Result<Vec<u8>, Outcome>)
+    async fn hedge<F>(self: &Arc<Self>, primary: F, h: Hedge<'_>, exclude: &[usize]) -> (usize, Result<PooledBuf, Outcome>)
     where
-        F: std::future::Future<Output = (usize, Result<Vec<u8>, Outcome>)> + Unpin,
+        F: std::future::Future<Output = (usize, Result<PooledBuf, Outcome>)> + Unpin,
     {
         let Ok(_permit) = self.hedges.try_acquire() else {
             return primary.await;
         };
         let mut avoid = exclude.to_vec();
         avoid.push(h.primary_id);
-        let Some(slot) = self.try_pick(&avoid, h.depot.depot_id) else {
+        let Some(slot) = self.try_pick(&avoid, h.depot.depot_id, h.expected_len) else {
             return primary.await;
         };
-        tracing::trace!("hedging {} away from {}", h.path, self.endpoints[h.primary_id].label());
+        tracing::trace!("hedging {} away from {}", h.path, self.endpoint(h.primary_id).label());
         let secondary = Box::pin(self.fetch_on(slot, h.depot, h.path, h.expected_len));
         let (first, rest) = match select(primary, secondary).await {
             Either::Left((r, other)) => (r, Either::Left(other)),
             Either::Right((r, other)) => {
                 // The secondary finished first; the primary is cancelled if it succeeded.
                 if r.1.is_ok() {
-                    self.record_slow(&self.endpoints[h.primary_id], h.expected_len, h.started.elapsed());
+                    self.record_slow(&self.endpoint(h.primary_id), h.expected_len, h.started.elapsed());
                 }
                 (r, Either::Right(other))
             }
@@ -821,13 +1299,13 @@ impl CdnPool {
         };
         if second.1.is_ok() {
             if let Err(e) = &first.1 {
-                self.penalize(&self.endpoints[first.0], e, h.depot.depot_id);
+                self.penalize(&self.endpoint(first.0), e, h.depot.depot_id);
             }
             return second;
         }
         // Both failed: the caller penalises the one it gets back.
         if let Err(e) = &second.1 {
-            self.penalize(&self.endpoints[second.0], e, h.depot.depot_id);
+            self.penalize(&self.endpoint(second.0), e, h.depot.depot_id);
         }
         first
     }
@@ -872,5 +1350,61 @@ mod tests {
                 assert!(d >= min - 1e-9 && d <= upper + 1e-9, "attempt {attempt}: {d} not in [{min}, {upper}]");
             }
         }
+    }
+
+    #[test]
+    fn order_resolved_addrs_preserves_os_order_or_prefers_ipv6() {
+        let v4a: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        let v4b: SocketAddr = "2.2.2.2:443".parse().unwrap();
+        let v6a: SocketAddr = "[2001:db8::2]:443".parse().unwrap();
+        let v6b: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+
+        let input = vec![v4a, v6a, v4a, v4b, v6b, v6a];
+        assert_eq!(
+            order_resolved_addrs(input.clone(), false),
+            vec![v4a, v6a, v4b, v6b]
+        );
+        assert_eq!(
+            order_resolved_addrs(input, true),
+            vec![v6a, v6b, v4a, v4b]
+        );
+    }
+
+    #[test]
+    fn buf_pool_reuses_and_trims() {
+        let pool = BufPool::new(2, 4096, 1024);
+        {
+            let mut b1 = pool.checkout(512);
+            b1.as_vec_mut().extend_from_slice(&[7u8; 5000]);
+            assert!(b1.as_vec_mut().capacity() > 4096);
+        }
+        assert_eq!(pool.stats(), (0, 1));
+        let b2 = pool.checkout(512);
+        assert_eq!(pool.stats(), (1, 1));
+        assert_eq!(b2.len(), 0);
+        assert!(b2.buf.capacity() <= 4096);
+    }
+
+    #[test]
+    fn unreachable_error_detection() {
+        let net = Error::Io(std::io::Error::from(std::io::ErrorKind::NetworkUnreachable));
+        assert!(is_unreachable_error(&net));
+        let host = Error::Io(std::io::Error::from(std::io::ErrorKind::HostUnreachable));
+        assert!(is_unreachable_error(&host));
+        let other = Error::Io(std::io::Error::from(std::io::ErrorKind::TimedOut));
+        assert!(!is_unreachable_error(&other));
+    }
+
+    #[test]
+    fn aimd_state_scales_and_backs_off() {
+        let mut s = EndpointState::new(6);
+        assert_eq!(s.limit, 6);
+        s.limit = (s.limit / 2).max(1);
+        assert_eq!(s.limit, 3);
+        s.limit = s.limit.saturating_sub(1).max(1);
+        assert_eq!(s.limit, 2);
+        s.limit = (s.limit / 2).max(1);
+        s.limit = (s.limit / 2).max(1);
+        assert_eq!(s.limit, 1);
     }
 }
