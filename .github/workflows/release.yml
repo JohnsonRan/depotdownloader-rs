@@ -38,14 +38,6 @@ jobs:
             os: windows-11-arm
             archive: zip
             bin: depotdownloader.exe
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            archive: tar.gz
-            bin: depotdownloader
-          - target: x86_64-apple-darwin
-            os: macos-15-intel
-            archive: tar.gz
-            bin: depotdownloader
 
     steps:
       - uses: actions/checkout@v7
@@ -142,7 +134,7 @@ jobs:
           Compress-Archive -Path $stageDir -DestinationPath "dist\$stage.zip" -Force
           Remove-Item -Recurse -Force $stageDir
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist-${{ matrix.target }}
           path: dist/depotdownloader-*
@@ -152,7 +144,7 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: dist-*
           merge-multiple: true
@@ -165,7 +157,7 @@ jobs:
           sha256sum *.tar.gz *.zip | sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: checksums
           path: dist/SHA256SUMS.txt
