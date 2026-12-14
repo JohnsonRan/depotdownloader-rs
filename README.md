@@ -19,7 +19,7 @@ You can also download the archive for your platform directly from [GitHub Releas
 
 ### From crates.io (compile from source)
 
-Requires Rust 1.95 or newer and a native build toolchain (C/C++ compiler and CMake):
+Requires Rust 1.100 or newer and a native build toolchain (C/C++ compiler and CMake):
 
 ```sh
 cargo install depotdownloader-rs --locked
@@ -27,7 +27,7 @@ cargo install depotdownloader-rs --locked
 
 ## Build and run
 
-Use Rust 1.95 or newer and a native build toolchain (C/C++ compiler and CMake).
+Use Rust 1.100 or newer and a native build toolchain (C/C++ compiler and CMake).
 The build uses the bundled protobuf definitions; no separate `protoc` is required.
 
 ```sh

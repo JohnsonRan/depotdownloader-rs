@@ -2,7 +2,7 @@
 name = "depotdownloader-rs"
 version = "0.3.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.100"
 description = "Steam depot downloader: a Rust port of SteamRE/DepotDownloader with a multi-CDN download engine"
 license = "GPL-2.0-only"
 readme = "README.md"
