@@ -55,11 +55,6 @@ depotdownloader -app 730 -dir ./cs2 -check-updates -languages-only
 depotdownloader -app 730 -dir ./cs2 -check-updates -languages-only -language schinese -json
 ```
 
-- **Update check:** `-check-updates` compares Steam PICS manifests against `.DepotDownloader/depot.config`
-  without downloading files or modifying disk state. It exits `0` when up-to-date, `2` when updates
-  are available or not installed locally, and `1` on errors. Combine with `-languages-only` to check
-  all language depots (or add `-language NAME` for a single language) and `-json` to emit pure JSON
-  on stdout while routing status logs to stderr.
 - **Access:** anonymous login only works for content Steam makes available to that account.
   Use `-username NAME` to be prompted for a password, or `-qr` to sign in by QR code.
   `-remember-password` saves a refresh token in `account.config` under the user's
@@ -85,17 +80,39 @@ srcds.exe
 regex:^bin/x64/.*\.dll$
 ```
 
-## Download settings
+## Parameters added by this port
 
-`-max-downloads` limits concurrent chunk jobs (default: auto, matching CDN pool
-capacity, 48 by default). `-max-servers` limits active CDN endpoints (default 8);
-each resolved host/IP pair counts separately. `-max-per-server` sets the base
-concurrency per endpoint (default 6; fast endpoints scale up automatically unless
-set explicitly). `-prefer-ipv6` prefers IPv6 CDN endpoints over IPv4 (when omitted,
-OS DNS resolution order is preserved). Slow requests may be retried on a second
-endpoint before the first completes; `-no-hedge` disables this. `-threads` controls
-decryption and decompression workers (default: logical CPUs, max 16). See `--help`
-for all options.
+The upstream parameters work as described in the
+[upstream README](https://github.com/SteamRE/DepotDownloader#parameters).
+This port adds the parameters below and changes the default of `-max-downloads`.
+Run `depotdownloader --help` for the full list.
+
+#### Download engine
+
+Parameter               | Description
+----------------------- | -----------
+`-max-downloads <#>`    | maximum number of chunks to download concurrently. (default: auto, `-max-servers` × `-max-per-server` limited to 32–64, which gives 48 with the defaults; upstream defaults to 8)
+`-max-servers <#>`      | number of CDN endpoints used at the same time. Each resolved host/IP pair counts separately. (default: 8)
+`-max-per-server <#>`   | base number of concurrent requests per CDN endpoint. Fast endpoints scale up automatically unless this is set explicitly. (default: 6)
+`-cdn <host[,host...]>` | only use these CDN hosts, separated by commas and matched case-insensitively against the hosts Steam returns.
+`-no-hedge`             | do not re-request slow chunks from a second CDN endpoint. By default a slow request may be retried on a second endpoint before the first one completes.
+`-prefer-ipv6`          | prefer IPv6 CDN endpoints over IPv4. (default: keep the operating system's DNS resolution order)
+`-threads <#>`          | number of worker threads for decryption and decompression. (default: number of logical CPUs, at most 16)
+
+#### Update checking
+
+Parameter               | Description
+----------------------- | -----------
+`-check-updates`        | compare the manifests Steam lists for the selected depots against the local `.DepotDownloader/depot.config`, without downloading files or changing anything on disk. Exits with `0` when everything is up to date, `2` when an update is available or a depot is not installed locally, and `1` on errors. Cannot be combined with `-manifest-only`, `-validate`, `-filelist`, `-pubfile` or `-ugc`.
+`-languages-only`       | only select depots that specify a language: all languages, or only the one given with `-language`. Cannot be combined with `-depot`.
+`-json`                 | print the `-check-updates` result as JSON on stdout and send status messages to stderr. Requires `-check-updates`.
+
+#### Output
+
+Parameter               | Description
+----------------------- | -----------
+`-no-progress`          | print periodic status lines instead of a progress bar. The progress bar is only shown when stderr is a terminal.
+`-verbose`              | print every validated and finished file.
 
 ## Tests
 
