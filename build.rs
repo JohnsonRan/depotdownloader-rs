@@ -18,7 +18,8 @@ fn main() {
     println!("cargo:rerun-if-changed=proto");
 
     let files: Vec<PathBuf> = PROTOS.iter().map(|p| proto_dir.join(p)).collect();
-    let fds = protox::compile(&files, [&proto_dir]).expect("failed to parse Steam protobuf definitions");
+    let fds =
+        protox::compile(&files, [&proto_dir]).expect("failed to parse Steam protobuf definitions");
 
     let mut config = prost_build::Config::new();
     // Bytes fields are large (manifest payloads, PICS buffers, chunk ids); keep them cheap to clone.

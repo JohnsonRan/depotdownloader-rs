@@ -55,7 +55,13 @@ fn with_verify_buf<R>(f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
     })
 }
 
-fn chunk_matches(f: &File, offset: u64, len: u32, checksum: u32, buf: &mut Vec<u8>) -> std::io::Result<bool> {
+fn chunk_matches(
+    f: &File,
+    offset: u64,
+    len: u32,
+    checksum: u32,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<bool> {
     let len = len as usize;
     if buf.len() < len {
         buf.resize(len, 0);
@@ -77,7 +83,11 @@ pub fn set_executable(path: &Path, exec: bool) -> std::io::Result<()> {
     let meta = fs::metadata(path)?;
     let mut perm = meta.permissions();
     let mode = perm.mode();
-    let new = if exec { mode | ((mode & 0o444) >> 2) } else { mode & !0o111 };
+    let new = if exec {
+        mode | ((mode & 0o444) >> 2)
+    } else {
+        mode & !0o111
+    };
     if new != mode {
         perm.set_mode(new);
         fs::set_permissions(path, perm)?;
@@ -117,7 +127,10 @@ pub fn remove_obsolete_path(path: &Path) -> bool {
 
 fn create_symlink(final_path: &Path, raw_target: &str) -> Result<()> {
     if raw_target.is_empty() {
-        eprintln!("Warning: skipping symlink {} with empty target.", final_path.display());
+        eprintln!(
+            "Warning: skipping symlink {} with empty target.",
+            final_path.display()
+        );
         return Ok(());
     }
 
@@ -157,7 +170,10 @@ fn create_symlink(final_path: &Path, raw_target: &str) -> Result<()> {
         };
         match res {
             Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(1314) => {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::PermissionDenied
+                    || e.raw_os_error() == Some(1314) =>
+            {
                 eprintln!(
                     "Warning: could not create symlink {} -> {target} ({e}); enable Developer Mode or run as Administrator to create symlinks on Windows.",
                     final_path.display()
@@ -185,7 +201,10 @@ fn chunks_contiguous_from_zero(chunks: &[ChunkData], file_size: u64) -> bool {
     if in_order {
         return cursor == file_size;
     }
-    let mut spans: Vec<(u64, u32)> = chunks.iter().map(|c| (c.offset, c.uncompressed_len)).collect();
+    let mut spans: Vec<(u64, u32)> = chunks
+        .iter()
+        .map(|c| (c.offset, c.uncompressed_len))
+        .collect();
     spans.sort_unstable_by_key(|&(off, _)| off);
     let mut pos = 0u64;
     for (off, len) in spans {
@@ -206,7 +225,15 @@ pub fn plan_file(
     verify_all: bool,
     verbose: bool,
 ) -> Result<PlannedFile> {
-    plan_file_with_staging(install_dir, staging_dir, file, old, verify_all, verbose, true)
+    plan_file_with_staging(
+        install_dir,
+        staging_dir,
+        file,
+        old,
+        verify_all,
+        verbose,
+        true,
+    )
 }
 
 /// Like [`plan_file`], skipping staging cleanup lookups when `staging_non_empty` is false.
@@ -280,7 +307,8 @@ pub fn plan_file_with_options(
     if !existed {
         if file.chunks.is_empty() {
             let f = File::create(&final_path).map_err(|e| alloc_err(&final_path, e))?;
-            f.set_len(file.size).map_err(|e| alloc_err(&final_path, e))?;
+            f.set_len(file.size)
+                .map_err(|e| alloc_err(&final_path, e))?;
             if exec {
                 let _ = set_executable(&final_path, true);
             }
@@ -308,7 +336,8 @@ pub fn plan_file_with_options(
                 set_executable: exec,
             });
         }
-        let sequential_new = file.chunks.len() > 1 && chunks_contiguous_from_zero(&file.chunks, file.size);
+        let sequential_new =
+            file.chunks.len() > 1 && chunks_contiguous_from_zero(&file.chunks, file.size);
         return Ok(PlannedFile {
             path: final_path,
             needed: file.chunks.clone(),
@@ -324,7 +353,9 @@ pub fn plan_file_with_options(
         println!("Validating {}", final_path.display());
     }
     let needed: Vec<ChunkData> = match old {
-        Some(prev) if prev.hash != file.hash => update_from_old(&final_path, &staging_path, file, prev, vol)?,
+        Some(prev) if prev.hash != file.hash => {
+            update_from_old(&final_path, &staging_path, file, prev, vol)?
+        }
         Some(_) if !verify_all => Vec::new(),
         _ => validate_in_place(&final_path, file)?,
     };
@@ -444,8 +475,12 @@ fn update_from_old(
     if copies.iter().all(|(o, n)| o.offset == n.offset) {
         // Every reusable chunk is already in place: patch the file directly.
         let f = fs_opt::open_for_write(final_path, false)?;
-        f.set_len(file.size)
-            .map_err(|e| Error::other(format!("Failed to resize file to expected size {}: {e}", final_path.display())))?;
+        f.set_len(file.size).map_err(|e| {
+            Error::other(format!(
+                "Failed to resize file to expected size {}: {e}",
+                final_path.display()
+            ))
+        })?;
         return Ok(needed);
     }
 
@@ -483,11 +518,23 @@ fn update_from_old(
     {
         let src = fs_opt::open_for_sequential_read(staging_path)?;
         let dst = File::create(final_path)?;
-        dst.set_len(file.size)
-            .map_err(|e| Error::other(format!("Failed to resize file to expected size {}: {e}", final_path.display())))?;
+        dst.set_len(file.size).map_err(|e| {
+            Error::other(format!(
+                "Failed to resize file to expected size {}: {e}",
+                final_path.display()
+            ))
+        })?;
         with_verify_buf(|buf| -> Result<()> {
             for run in runs {
-                let res = fs_opt::clone_or_copy_range(&src, run.src_off, &dst, run.dst_off, run.len, vol, buf)?;
+                let res = fs_opt::clone_or_copy_range(
+                    &src,
+                    run.src_off,
+                    &dst,
+                    run.dst_off,
+                    run.len,
+                    vol,
+                    buf,
+                )?;
                 if res.eof {
                     needed.extend(run.chunks.into_iter().cloned());
                 }
@@ -588,7 +635,10 @@ mod tests {
         }
         #[cfg(windows)]
         {
-            let is_dir = link.parent().map(|p| p.join(target)).is_some_and(|p| p.is_dir());
+            let is_dir = link
+                .parent()
+                .map(|p| p.join(target))
+                .is_some_and(|p| p.is_dir());
             let res = if is_dir {
                 std::os::windows::fs::symlink_dir(target, link)
             } else {
@@ -596,7 +646,12 @@ mod tests {
             };
             match res {
                 Ok(()) => true,
-                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(1314) => false,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::PermissionDenied
+                        || e.raw_os_error() == Some(1314) =>
+                {
+                    false
+                }
                 Err(e) => panic!("unexpected symlink error: {e}"),
             }
         }
@@ -619,9 +674,17 @@ mod tests {
         assert!(planned.needed.is_empty());
         assert!(!fs::symlink_metadata(&planned.path).is_ok_and(|m| m.file_type().is_file()));
         #[cfg(unix)]
-        assert!(fs::symlink_metadata(&planned.path).unwrap().file_type().is_symlink());
+        assert!(
+            fs::symlink_metadata(&planned.path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         if fs::symlink_metadata(&planned.path).is_ok_and(|m| m.file_type().is_symlink()) {
-            assert_eq!(fs::read_link(&planned.path).unwrap(), Path::new("libfoo.so.1"));
+            assert_eq!(
+                fs::read_link(&planned.path).unwrap(),
+                Path::new("libfoo.so.1")
+            );
         }
     }
 
@@ -721,7 +784,16 @@ mod tests {
                 uncompressed_len: data.len() as u32,
             }],
         };
-        let planned = plan_file_with_staging(root, &root.join("staging"), &file, None, false, false, false).unwrap();
+        let planned = plan_file_with_staging(
+            root,
+            &root.join("staging"),
+            &file,
+            None,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
         assert!(planned.lazy_create);
         assert!(!planned.defer_create);
         assert!(!planned.sequential_new);
@@ -735,7 +807,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let file = manifest_file(b"abcdefgh");
-        let planned = plan_file_with_staging(root, &root.join("staging"), &file, None, false, false, false).unwrap();
+        let planned = plan_file_with_staging(
+            root,
+            &root.join("staging"),
+            &file,
+            None,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
         assert!(!planned.lazy_create);
         assert!(planned.defer_create);
         assert!(planned.sequential_new);
@@ -831,8 +912,13 @@ mod tests {
         let path = root.join("big.pak");
         fs::write(&path, &data).unwrap();
 
-        let planned = plan_file_with_staging(root, &root.join("staging"), &file, None, true, false, false).unwrap();
+        let planned =
+            plan_file_with_staging(root, &root.join("staging"), &file, None, true, false, false)
+                .unwrap();
         let offsets: Vec<u64> = planned.needed.iter().map(|c| c.offset).collect();
-        assert_eq!(offsets, vec![(2 * chunk_size) as u64, (31 * chunk_size) as u64]);
+        assert_eq!(
+            offsets,
+            vec![(2 * chunk_size) as u64, (31 * chunk_size) as u64]
+        );
     }
 }

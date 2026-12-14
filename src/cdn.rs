@@ -12,8 +12,8 @@ use std::collections::{HashMap, HashSet};
 use std::error::Error as StdError;
 use std::net::{IpAddr, SocketAddr};
 use std::ops::{Deref, DerefMut};
-use std::sync::{Arc, OnceLock, Weak};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
@@ -109,7 +109,10 @@ impl BufPool {
     }
 
     pub fn stats(&self) -> (u64, u64) {
-        (self.hits.load(Ordering::Relaxed), self.allocs.load(Ordering::Relaxed))
+        (
+            self.hits.load(Ordering::Relaxed),
+            self.allocs.load(Ordering::Relaxed),
+        )
     }
 }
 
@@ -337,9 +340,18 @@ pub fn shared_tls_config(http1_only: bool) -> Result<rustls::ClientConfig> {
     Ok(cfg)
 }
 
-fn build_client(host: &str, addr: Option<SocketAddr>, per_server: usize, lancache: bool) -> Result<reqwest::Client> {
+fn build_client(
+    host: &str,
+    addr: Option<SocketAddr>,
+    per_server: usize,
+    lancache: bool,
+) -> Result<reqwest::Client> {
     let mut b = reqwest::Client::builder()
-        .user_agent(if lancache { "Valve/Steam HTTP Client 1.0".to_string() } else { user_agent() })
+        .user_agent(if lancache {
+            "Valve/Steam HTTP Client 1.0".to_string()
+        } else {
+            user_agent()
+        })
         .tls_backend_preconfigured(shared_tls_config(true)?)
         .http1_only()
         .tcp_nodelay(true)
@@ -353,7 +365,10 @@ fn build_client(host: &str, addr: Option<SocketAddr>, per_server: usize, lancach
     Ok(b.build()?)
 }
 
-pub(crate) fn order_resolved_addrs(addrs: impl IntoIterator<Item = SocketAddr>, prefer_ipv6: bool) -> Vec<SocketAddr> {
+pub(crate) fn order_resolved_addrs(
+    addrs: impl IntoIterator<Item = SocketAddr>,
+    prefer_ipv6: bool,
+) -> Vec<SocketAddr> {
     let mut seen = HashSet::new();
     let mut deduped = Vec::new();
     for addr in addrs {
@@ -410,7 +425,9 @@ fn is_private(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
         IpAddr::V6(v6) => {
-            v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00 || (v6.segments()[0] & 0xffc0) == 0xfe80
+            v6.is_loopback()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
         }
     }
 }
@@ -442,10 +459,9 @@ impl CdnPool {
             .filter(|s| s.kind == "SteamCache" || s.kind == "CDN")
             .filter(|s| {
                 cfg.only_hosts.is_empty()
-                    || cfg
-                        .only_hosts
-                        .iter()
-                        .any(|h| h.eq_ignore_ascii_case(&s.host) || h.eq_ignore_ascii_case(&s.vhost))
+                    || cfg.only_hosts.iter().any(|h| {
+                        h.eq_ignore_ascii_case(&s.host) || h.eq_ignore_ascii_case(&s.vhost)
+                    })
             })
             .collect();
         eligible.sort_by(|a, b| {
@@ -463,11 +479,19 @@ impl CdnPool {
 
         // Resolve only enough servers up front to saturate active + warm standby,
         // and resolve remaining hosts lazily in the background.
-        let initial_hosts = (cfg.max_servers.max(1) * 2).clamp(8, 20).min(eligible.len());
+        let initial_hosts = (cfg.max_servers.max(1) * 2)
+            .clamp(8, 20)
+            .min(eligible.len());
         let rest_servers = eligible.split_off(initial_hosts);
 
         let lookups = eligible.iter().map(|s| {
-            let port = if lancache_ip.is_some() { 80 } else if s.https { 443 } else { 80 };
+            let port = if lancache_ip.is_some() {
+                80
+            } else if s.https {
+                443
+            } else {
+                80
+            };
             let host = s.vhost.clone();
             let prefer_ipv6 = cfg.prefer_ipv6;
             async move {
@@ -477,7 +501,8 @@ impl CdnPool {
                 }
             }
         });
-        let resolved: Vec<Vec<SocketAddr>> = futures::stream::iter(lookups).buffered(16).collect().await;
+        let resolved: Vec<Vec<SocketAddr>> =
+            futures::stream::iter(lookups).buffered(16).collect().await;
 
         // Interleave IPs across servers so the first N endpoints cover as many hosts as possible.
         let mut per_server: Vec<Vec<(CdnServerInfo, Option<SocketAddr>)>> = Vec::new();
@@ -486,7 +511,12 @@ impl CdnPool {
                 // Let the HTTP client resolve it itself (e.g. resolver differences).
                 per_server.push(vec![(server, None)]);
             } else {
-                per_server.push(addrs.into_iter().map(|a| (server.clone(), Some(a))).collect());
+                per_server.push(
+                    addrs
+                        .into_iter()
+                        .map(|a| (server.clone(), Some(a)))
+                        .collect(),
+                );
             }
         }
         let mut ordered = Vec::new();
@@ -556,7 +586,13 @@ impl CdnPool {
             let prefer_ipv6 = pool.cfg.prefer_ipv6;
             tokio::spawn(async move {
                 let lookups = rest_servers.into_iter().map(|s| async move {
-                    let port = if lancache_ip.is_some() { 80 } else if s.https { 443 } else { 80 };
+                    let port = if lancache_ip.is_some() {
+                        80
+                    } else if s.https {
+                        443
+                    } else {
+                        80
+                    };
                     let addrs = match lancache_ip {
                         Some(ip) => vec![SocketAddr::new(ip, 80)],
                         None => resolve(&s.vhost, port, prefer_ipv6).await,
@@ -658,15 +694,24 @@ impl CdnPool {
         if !mib_samples.is_empty() {
             mib_samples.sort_by(|a, b| a.total_cmp(b));
             ttfb_samples.sort_by(|a, b| a.total_cmp(b));
-            self.baseline_secs_per_mib
-                .store(mib_samples[mib_samples.len() / 2].to_bits(), Ordering::Relaxed);
-            self.baseline_ttfb_secs
-                .store(ttfb_samples[ttfb_samples.len() / 2].to_bits(), Ordering::Relaxed);
+            self.baseline_secs_per_mib.store(
+                mib_samples[mib_samples.len() / 2].to_bits(),
+                Ordering::Relaxed,
+            );
+            self.baseline_ttfb_secs.store(
+                ttfb_samples[ttfb_samples.len() / 2].to_bits(),
+                Ordering::Relaxed,
+            );
         }
     }
 
     /// Pick the endpoint with the lowest expected completion time and reserve a slot on it.
-    fn try_pick(self: &Arc<Self>, exclude: &[usize], depot_id: u32, expected_len: Option<u64>) -> Option<Slot> {
+    fn try_pick(
+        self: &Arc<Self>,
+        exclude: &[usize],
+        depot_id: u32,
+        expected_len: Option<u64>,
+    ) -> Option<Slot> {
         let now = Instant::now();
         let baseline_mib = self.baseline_secs_per_mib();
         let baseline_ttfb = self.baseline_ttfb_secs();
@@ -813,7 +858,10 @@ impl CdnPool {
                 let s = eps[id].state.lock();
                 if s.samples >= 4 {
                     measured.push(s.ewma_secs_per_mib);
-                    if s.samples >= 6 && !s.demoted && slowest.is_none_or(|(_, max_s)| s.ewma_secs_per_mib > max_s) {
+                    if s.samples >= 6
+                        && !s.demoted
+                        && slowest.is_none_or(|(_, max_s)| s.ewma_secs_per_mib > max_s)
+                    {
                         slowest = Some((pos, s.ewma_secs_per_mib));
                     }
                 }
@@ -886,7 +934,10 @@ impl CdnPool {
             s.consecutive_failures = 0;
             s.throttle_streak = 0;
             s.cooldowns = 0;
-            if s.limit < self.max_limit && s.ewma_secs_per_mib <= baseline * 1.15 && inflight + 1 >= s.limit {
+            if s.limit < self.max_limit
+                && s.ewma_secs_per_mib <= baseline * 1.15
+                && inflight + 1 >= s.limit
+            {
                 s.samples_since_bump += 1;
                 if s.samples_since_bump >= 8 {
                     s.limit += 1;
@@ -929,7 +980,10 @@ impl CdnPool {
             s.disabled
         };
         if disable {
-            eprintln!("Disabling CDN endpoint {} after failure ({err})", ep.label());
+            eprintln!(
+                "Disabling CDN endpoint {} after failure ({err})",
+                ep.label()
+            );
             self.promote_standby();
         }
     }
@@ -942,7 +996,11 @@ impl CdnPool {
         let secs = (5u64 << s.throttle_streak.min(4)).min(60);
         s.cooldown_until = Some(Instant::now() + Duration::from_secs(secs));
         s.ewma_secs_per_mib = s.ewma_secs_per_mib.max(0.5) * 1.5;
-        tracing::debug!("throttled {}; cooling down for {secs}s (limit={})", ep.label(), s.limit);
+        tracing::debug!(
+            "throttled {}; cooling down for {secs}s (limit={})",
+            ep.label(),
+            s.limit
+        );
     }
 
     /// The penalty applied when a chunk from this endpoint fails verification.
@@ -960,10 +1018,17 @@ impl CdnPool {
             if refresh {
                 tokens.remove(&key);
             }
-            tokens.entry(key).or_insert_with(|| Arc::new(OnceCell::new())).clone()
+            tokens
+                .entry(key)
+                .or_insert_with(|| Arc::new(OnceCell::new()))
+                .clone()
         };
         cell.get_or_init(|| async {
-            match self.steam.cdn_auth_token(depot.app_id, depot.depot_id, host).await {
+            match self
+                .steam
+                .cdn_auth_token(depot.app_id, depot.depot_id, host)
+                .await
+            {
                 Ok((res, token, exp)) if res.is_ok() => {
                     tracing::debug!("Got CDN auth token for {host} (expires {exp})");
                     Some(token)
@@ -1007,13 +1072,23 @@ impl CdnPool {
                     .replace("%host%", &ep.vhost)
                     .replace("%path%", &format!("/{path}"));
                 let scheme = if p.https { "https" } else { "http" };
-                format!("{scheme}://{}/{}{query}", p.vhost, rewritten.trim_start_matches('/'))
+                format!(
+                    "{scheme}://{}/{}{query}",
+                    p.vhost,
+                    rewritten.trim_start_matches('/')
+                )
             }
             _ => format!("{scheme}://{}/{path}{query}", ep.vhost),
         }
     }
 
-    async fn get_once(&self, ep: &Endpoint, path: &str, token: Option<&str>, expected_len: Option<u64>) -> (Duration, Outcome) {
+    async fn get_once(
+        &self,
+        ep: &Endpoint,
+        path: &str,
+        token: Option<&str>,
+        expected_len: Option<u64>,
+    ) -> (Duration, Outcome) {
         let client = match ep.client() {
             Ok(c) => c,
             Err(e) => return (Duration::ZERO, Outcome::Failed(e)),
@@ -1112,7 +1187,9 @@ impl CdnPool {
         let mut tried_token = false;
         loop {
             let start = Instant::now();
-            let (ttfb, outcome) = self.get_once(&ep, path, token.as_deref(), expected_len).await;
+            let (ttfb, outcome) = self
+                .get_once(&ep, path, token.as_deref(), expected_len)
+                .await;
             match outcome {
                 Outcome::Ok(data) => {
                     self.record_success(&ep, data.len(), ttfb, start.elapsed());
@@ -1141,7 +1218,8 @@ impl CdnPool {
 
     fn hedge_delay(&self, expected_len: Option<u64>, tail_mode: bool) -> Duration {
         let size = expected_len.unwrap_or(1 << 20).max(64 * 1024) as f64;
-        let typical = self.baseline_ttfb_secs() + self.baseline_secs_per_mib() * size / REFERENCE_SIZE;
+        let typical =
+            self.baseline_ttfb_secs() + self.baseline_secs_per_mib() * size / REFERENCE_SIZE;
         if tail_mode {
             Duration::from_secs_f64((typical * 1.5).clamp(0.15, 3.0))
         } else {
@@ -1157,7 +1235,8 @@ impl CdnPool {
         expected_len: Option<u64>,
         exclude: Vec<usize>,
     ) -> Result<(PooledBuf, usize)> {
-        self.download_chunk(depot, path, expected_len, exclude, false).await
+        self.download_chunk(depot, path, expected_len, exclude, false)
+            .await
     }
 
     /// Download `path` with retries across endpoints, allowing shorter hedge delays near the tail.
@@ -1178,8 +1257,11 @@ impl CdnPool {
                     // Every endpoint was tried; give them all another chance after backing off.
                     exclude.clear();
                     cycles += 1;
-                    let delay = jittered_backoff(cycles, Duration::from_secs(1), Duration::from_secs(30));
-                    tracing::debug!("all CDN endpoints tried for {path}; backing off {delay:?} before retry cycle {cycles}");
+                    let delay =
+                        jittered_backoff(cycles, Duration::from_secs(1), Duration::from_secs(30));
+                    tracing::debug!(
+                        "all CDN endpoints tried for {path}; backing off {delay:?} before retry cycle {cycles}"
+                    );
                     tokio::time::sleep(delay).await;
                     continue;
                 }
@@ -1190,11 +1272,19 @@ impl CdnPool {
             let started = Instant::now();
             let primary = Box::pin(self.fetch_on(slot, depot, path, expected_len));
             let result = if self.cfg.hedge {
-                let delay = Box::pin(tokio::time::sleep(self.hedge_delay(expected_len, tail_mode)));
+                let delay = Box::pin(tokio::time::sleep(
+                    self.hedge_delay(expected_len, tail_mode),
+                ));
                 match select(primary, delay).await {
                     Either::Left((r, _)) => r,
                     Either::Right(((), primary)) => {
-                        let hedge = Hedge { primary_id, started, depot, path, expected_len };
+                        let hedge = Hedge {
+                            primary_id,
+                            started,
+                            depot,
+                            path,
+                            expected_len,
+                        };
                         self.hedge(primary, hedge, &exclude).await
                     }
                 }
@@ -1245,7 +1335,9 @@ impl CdnPool {
             Outcome::Forbidden(_) => {
                 ep.state.lock().forbidden_depots.insert(depot_id);
             }
-            Outcome::Failed(e) if matches!(e.http_status(), Some(429 | 503)) => self.record_throttled(ep),
+            Outcome::Failed(e) if matches!(e.http_status(), Some(429 | 503)) => {
+                self.record_throttled(ep)
+            }
             Outcome::Failed(e) => self.record_failure(ep, &e.to_string(), is_unreachable_error(e)),
             Outcome::NotFound | Outcome::Ok(_) => {}
         }
@@ -1266,7 +1358,12 @@ impl CdnPool {
     }
 
     /// The primary request is slow: race it against a different endpoint if one is idle.
-    async fn hedge<F>(self: &Arc<Self>, primary: F, h: Hedge<'_>, exclude: &[usize]) -> (usize, Result<PooledBuf, Outcome>)
+    async fn hedge<F>(
+        self: &Arc<Self>,
+        primary: F,
+        h: Hedge<'_>,
+        exclude: &[usize],
+    ) -> (usize, Result<PooledBuf, Outcome>)
     where
         F: std::future::Future<Output = (usize, Result<PooledBuf, Outcome>)> + Unpin,
     {
@@ -1278,14 +1375,22 @@ impl CdnPool {
         let Some(slot) = self.try_pick(&avoid, h.depot.depot_id, h.expected_len) else {
             return primary.await;
         };
-        tracing::trace!("hedging {} away from {}", h.path, self.endpoint(h.primary_id).label());
+        tracing::trace!(
+            "hedging {} away from {}",
+            h.path,
+            self.endpoint(h.primary_id).label()
+        );
         let secondary = Box::pin(self.fetch_on(slot, h.depot, h.path, h.expected_len));
         let (first, rest) = match select(primary, secondary).await {
             Either::Left((r, other)) => (r, Either::Left(other)),
             Either::Right((r, other)) => {
                 // The secondary finished first; the primary is cancelled if it succeeded.
                 if r.1.is_ok() {
-                    self.record_slow(&self.endpoint(h.primary_id), h.expected_len, h.started.elapsed());
+                    self.record_slow(
+                        &self.endpoint(h.primary_id),
+                        h.expected_len,
+                        h.started.elapsed(),
+                    );
                 }
                 (r, Either::Right(other))
             }
@@ -1347,7 +1452,10 @@ mod tests {
             let upper = (unjittered * 1.25).min(max.as_secs_f64());
             for _ in 0..32 {
                 let d = jittered_backoff(attempt, base, max).as_secs_f64();
-                assert!(d >= min - 1e-9 && d <= upper + 1e-9, "attempt {attempt}: {d} not in [{min}, {upper}]");
+                assert!(
+                    d >= min - 1e-9 && d <= upper + 1e-9,
+                    "attempt {attempt}: {d} not in [{min}, {upper}]"
+                );
             }
         }
     }
@@ -1364,10 +1472,7 @@ mod tests {
             order_resolved_addrs(input.clone(), false),
             vec![v4a, v6a, v4b, v6b]
         );
-        assert_eq!(
-            order_resolved_addrs(input, true),
-            vec![v6a, v6b, v4a, v4b]
-        );
+        assert_eq!(order_resolved_addrs(input, true), vec![v6a, v6b, v4a, v4b]);
     }
 
     #[test]

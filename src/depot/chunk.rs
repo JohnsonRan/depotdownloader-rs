@@ -119,7 +119,9 @@ fn vzstd_decompress_into(buf: &[u8], expected: usize, out: &mut Vec<u8>) -> Resu
     }
     let size = u32::from_le_bytes(buf[n - 11..n - 7].try_into().unwrap()) as usize;
     if size != expected {
-        return Err(Error::Corrupt(format!("VZstd size {size} != expected {expected}")));
+        return Err(Error::Corrupt(format!(
+            "VZstd size {size} != expected {expected}"
+        )));
     }
     let input = &buf[VZSTD_HEADER_LEN..n - VZSTD_FOOTER_LEN];
 
@@ -155,7 +157,9 @@ fn vzip_decompress_into(buf: &[u8], expected: usize, out: &mut Vec<u8>) -> Resul
     }
     let size = u32::from_le_bytes(footer[4..8].try_into().unwrap()) as usize;
     if size != expected {
-        return Err(Error::Corrupt(format!("VZip size {size} != expected {expected}")));
+        return Err(Error::Corrupt(format!(
+            "VZip size {size} != expected {expected}"
+        )));
     }
     let props = &buf[VZIP_HEADER_LEN..VZIP_HEADER_LEN + LZMA_PROPS_LEN];
     let compressed = &buf[VZIP_HEADER_LEN + LZMA_PROPS_LEN..n - VZIP_FOOTER_LEN];
@@ -182,7 +186,13 @@ impl ReusableLzmaDecoder {
         }
     }
 
-    fn decompress(&mut self, props: &[u8], compressed: &[u8], size: usize, out: &mut Vec<u8>) -> Result<()> {
+    fn decompress(
+        &mut self,
+        props: &[u8],
+        compressed: &[u8],
+        size: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
         let mut header = [0u8; 13];
         header[..5].copy_from_slice(props);
         header[5..].copy_from_slice(&(size as u64).to_le_bytes());
@@ -285,7 +295,12 @@ impl Drop for ReusableLzmaDecoder {
 
 /// Decode raw LZMA1 data with known properties and size by presenting it to liblzma
 /// as a `.lzma` ("alone") stream: 5 property bytes, 8 byte size, then the data.
-fn lzma_alone_decompress_into(props: &[u8], compressed: &[u8], size: usize, out: &mut Vec<u8>) -> Result<()> {
+fn lzma_alone_decompress_into(
+    props: &[u8],
+    compressed: &[u8],
+    size: usize,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     thread_local! {
         static LZMA: RefCell<ReusableLzmaDecoder> = RefCell::new(ReusableLzmaDecoder::new());
     }
@@ -392,7 +407,9 @@ mod tests {
 
     #[test]
     fn vzstd_roundtrip() {
-        let data: Vec<u8> = (0..100_000u32).flat_map(|i| (i % 251).to_le_bytes()).collect();
+        let data: Vec<u8> = (0..100_000u32)
+            .flat_map(|i| (i % 251).to_le_bytes())
+            .collect();
         let comp = zstd::bulk::compress(&data, 3).unwrap();
         let mut buf = b"VSZa\0\0\0\0".to_vec();
         buf.extend_from_slice(&comp);
@@ -408,7 +425,9 @@ mod tests {
     #[test]
     fn vzip_roundtrip() {
         use liblzma::stream::{Action, LzmaOptions, Status, Stream};
-        let data: Vec<u8> = (0..50_000u32).flat_map(|i| (i % 97).to_le_bytes()).collect();
+        let data: Vec<u8> = (0..50_000u32)
+            .flat_map(|i| (i % 97).to_le_bytes())
+            .collect();
         // Produce a .lzma (alone) stream and convert it to VZip layout.
         let opts = LzmaOptions::new_preset(6).unwrap();
         let mut enc = Stream::new_lzma_encoder(&opts).unwrap();
@@ -436,7 +455,9 @@ mod tests {
     #[test]
     fn process_chunk_into_reuses_buffer_across_sizes() {
         use aes::Aes256;
-        use aes::cipher::{Array, BlockCipherEncrypt, BlockModeEncrypt, KeyInit, KeyIvInit, block_padding::Pkcs7};
+        use aes::cipher::{
+            Array, BlockCipherEncrypt, BlockModeEncrypt, KeyInit, KeyIvInit, block_padding::Pkcs7,
+        };
 
         fn seal_vzstd(plain: &[u8], key: &DepotKey, iv: [u8; 16]) -> Vec<u8> {
             let comp = zstd::bulk::compress(plain, 3).unwrap();
@@ -455,7 +476,9 @@ mod tests {
             let cbc = cbc::Encryptor::<Aes256>::new(&key, &iv);
             let mut body = vec![0u8; framed.len() + 16];
             body[..framed.len()].copy_from_slice(&framed);
-            let ct = cbc.encrypt_padded::<Pkcs7>(&mut body, framed.len()).unwrap();
+            let ct = cbc
+                .encrypt_padded::<Pkcs7>(&mut body, framed.len())
+                .unwrap();
             let mut out = enc_iv.to_vec();
             out.extend_from_slice(ct);
             out
@@ -468,11 +491,25 @@ mod tests {
         let mut c_small = seal_vzstd(&small, &key, [2u8; 16]);
 
         let mut out = vec![0xAAu8; 8192];
-        process_chunk_into(&mut c_big, &key, big.len() as u32, adler_hash(&big), &mut out).unwrap();
+        process_chunk_into(
+            &mut c_big,
+            &key,
+            big.len() as u32,
+            adler_hash(&big),
+            &mut out,
+        )
+        .unwrap();
         assert_eq!(out, big);
 
         let reused_cap = out.capacity();
-        process_chunk_into(&mut c_small, &key, small.len() as u32, adler_hash(&small), &mut out).unwrap();
+        process_chunk_into(
+            &mut c_small,
+            &key,
+            small.len() as u32,
+            adler_hash(&small),
+            &mut out,
+        )
+        .unwrap();
         assert_eq!(out, small);
         assert_eq!(out.capacity(), reused_cap);
     }
@@ -488,7 +525,8 @@ mod tests {
             enc.process_vec(data, &mut alone, Action::Finish).unwrap();
             loop {
                 alone.reserve(4096);
-                if let Status::StreamEnd = enc.process_vec(&[], &mut alone, Action::Finish).unwrap() {
+                if let Status::StreamEnd = enc.process_vec(&[], &mut alone, Action::Finish).unwrap()
+                {
                     break;
                 }
             }
@@ -503,8 +541,12 @@ mod tests {
             buf
         }
 
-        let a: Vec<u8> = (0..12_000u32).flat_map(|i| (i % 131).to_le_bytes()).collect();
-        let b: Vec<u8> = (0..8_000u32).flat_map(|i| ((i * 3) % 199).to_le_bytes()).collect();
+        let a: Vec<u8> = (0..12_000u32)
+            .flat_map(|i| (i % 131).to_le_bytes())
+            .collect();
+        let b: Vec<u8> = (0..8_000u32)
+            .flat_map(|i| ((i * 3) % 199).to_le_bytes())
+            .collect();
         let va = build_vzip(&a);
         let mut bad = build_vzip(&b);
         let mid = bad.len() / 2;
@@ -539,7 +581,9 @@ mod tests {
             cursor.into_inner()
         }
 
-        let data: Vec<u8> = (0..32_000u32).flat_map(|i| (i % 61).to_le_bytes()).collect();
+        let data: Vec<u8> = (0..32_000u32)
+            .flat_map(|i| (i % 61).to_le_bytes())
+            .collect();
         let stored = build_zip(&data, CompressionMethod::Stored);
         let deflated = build_zip(&data, CompressionMethod::Deflated);
 

@@ -190,12 +190,20 @@ impl DepotManifest {
             let name = m.filename.unwrap_or_default();
             let link_target = m.linktarget.unwrap_or_default();
             files.push(FileData {
-                name: if filenames_encrypted { name } else { normalize_name(&name) },
+                name: if filenames_encrypted {
+                    name
+                } else {
+                    normalize_name(&name)
+                },
                 name_hash: m.sha_filename.unwrap_or_default(),
                 flags: m.flags.unwrap_or(0),
                 size: m.size.unwrap_or(0),
                 hash: m.sha_content.unwrap_or_default(),
-                link_target: if filenames_encrypted { link_target } else { normalize_name(&link_target) },
+                link_target: if filenames_encrypted {
+                    link_target
+                } else {
+                    normalize_name(&link_target)
+                },
                 chunks,
             });
         }
@@ -219,15 +227,16 @@ impl DepotManifest {
         }
         let cipher = DepotCipher::new(key);
         if self.files.len() >= 1024 {
-            self.files
-                .par_iter_mut()
-                .try_for_each_init(DecryptScratch::default, |scratch, file| -> Result<()> {
+            self.files.par_iter_mut().try_for_each_init(
+                DecryptScratch::default,
+                |scratch, file| -> Result<()> {
                     file.name = decrypt_name(&file.name, &cipher, scratch)?;
                     if !file.link_target.is_empty() {
                         file.link_target = decrypt_name(&file.link_target, &cipher, scratch)?;
                     }
                     Ok(())
-                })?;
+                },
+            )?;
             self.files
                 .par_sort_by(|a, b| cmp_ignore_ascii_case(&a.name, &b.name));
         } else {
@@ -308,7 +317,11 @@ impl DepotManifest {
             cb_disk_original: Some(self.total_uncompressed),
             cb_disk_compressed: Some(self.total_compressed),
             unique_chunks: Some(self.unique_chunk_count() as u32),
-            crc_encrypted: Some(if self.filenames_encrypted { crc } else { self.encrypted_crc }),
+            crc_encrypted: Some(if self.filenames_encrypted {
+                crc
+            } else {
+                self.encrypted_crc
+            }),
             crc_clear: Some(if self.filenames_encrypted { 0 } else { crc }),
         };
         let metadata_bytes = metadata.encode_to_vec();
@@ -479,7 +492,9 @@ mod tests {
     #[test]
     fn decrypt_filenames_seq_and_parallel() {
         use aes::Aes256;
-        use aes::cipher::{Array, BlockCipherEncrypt, BlockModeEncrypt, KeyInit, KeyIvInit, block_padding::Pkcs7};
+        use aes::cipher::{
+            Array, BlockCipherEncrypt, BlockModeEncrypt, KeyInit, KeyIvInit, block_padding::Pkcs7,
+        };
 
         fn seal_name(plain: &str, key: &DepotKey, iv: [u8; 16]) -> String {
             let mut bytes = plain.as_bytes().to_vec();
@@ -526,7 +541,10 @@ mod tests {
             assert!(!m.filenames_encrypted);
             assert_eq!(m.files[0].name, "dir/file_0000.bin");
             assert_eq!(m.files[0].link_target, "dir/target.bin");
-            assert_eq!(m.files[count - 1].name, format!("dir/file_{:04}.bin", count - 1));
+            assert_eq!(
+                m.files[count - 1].name,
+                format!("dir/file_{:04}.bin", count - 1)
+            );
         }
     }
 }

@@ -70,7 +70,9 @@ pub fn read_password(prompt: &str) -> Result<String> {
 /// Render a QR code for the Steam mobile app using half-block characters.
 pub fn display_qr(url: &str) {
     use qrcode::{EcLevel, QrCode, render::unicode::Dense1x2};
-    status_println(format_args!("Use the Steam Mobile App to sign in with this QR code:"));
+    status_println(format_args!(
+        "Use the Steam Mobile App to sign in with this QR code:"
+    ));
     match QrCode::with_error_correction_level(url, EcLevel::L) {
         Ok(code) => {
             let image = code

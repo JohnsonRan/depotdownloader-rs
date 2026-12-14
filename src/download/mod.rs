@@ -59,7 +59,11 @@ fn tool_parent_app_id(common: Option<&KeyValue>, is_app_check: bool) -> Option<u
         return None;
     }
     let common = common?;
-    if !common.get("type").as_str().is_some_and(|t| t.eq_ignore_ascii_case("Tool")) {
+    if !common
+        .get("type")
+        .as_str()
+        .is_some_and(|t| t.eq_ignore_ascii_case("Tool"))
+    {
         return None;
     }
     common.get("parent").as_u32().filter(|&p| p != 0)
@@ -77,7 +81,12 @@ fn packages_grant_access<'a>(
         if app_ids.iter().any(|c| c.as_u32() == Some(depot_id)) {
             return true;
         }
-        if pkg.get("depotids").children.iter().any(|c| c.as_u32() == Some(depot_id)) {
+        if pkg
+            .get("depotids")
+            .children
+            .iter()
+            .any(|c| c.as_u32() == Some(depot_id))
+        {
             return true;
         }
         if let Some(parent) = parent_app_id
@@ -89,7 +98,11 @@ fn packages_grant_access<'a>(
     common.is_some_and(|c| c.get("FreeToDownload").as_bool())
 }
 
-fn depot_effective_branch<'a>(depots: Option<&KeyValue>, depot_id: u32, requested: &'a str) -> &'a str {
+fn depot_effective_branch<'a>(
+    depots: Option<&KeyValue>,
+    depot_id: u32,
+    requested: &'a str,
+) -> &'a str {
     let shared = depots
         .map(|d| d.get(&depot_id.to_string()).get("sharedinstall").as_bool())
         .unwrap_or(false);
@@ -193,12 +206,23 @@ pub struct DepotFilter<'a> {
     pub low_violence: bool,
 }
 
-fn selected_depot_from_section(depot_id: u32, manifest_id: u64, section: &KeyValue) -> SelectedDepot {
+fn selected_depot_from_section(
+    depot_id: u32,
+    manifest_id: u64,
+    section: &KeyValue,
+) -> SelectedDepot {
     let config = section.get("config");
     let non_empty = |k: &str| {
         config
             .is_valid()
-            .then(|| config.get(k).as_str().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string))
+            .then(|| {
+                config
+                    .get(k)
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string)
+            })
             .flatten()
     };
     SelectedDepot {
@@ -234,7 +258,9 @@ fn select_depots(
         let mut missing = Vec::new();
         for &(depot_id, manifest_id) in requested {
             match available.get(&depot_id) {
-                Some(section) => selected.push(selected_depot_from_section(depot_id, manifest_id, section)),
+                Some(section) => {
+                    selected.push(selected_depot_from_section(depot_id, manifest_id, section))
+                }
                 None => missing.push(depot_id.to_string()),
             }
         }
@@ -253,7 +279,9 @@ fn select_depots(
             if section.children.is_empty() {
                 continue;
             }
-            let Ok(id) = section.name.parse::<u32>() else { continue };
+            let Ok(id) = section.name.parse::<u32>() else {
+                continue;
+            };
             let depot = selected_depot_from_section(id, INVALID_MANIFEST_ID, section);
             if filter.languages_only && depot.language.is_none() {
                 continue;
@@ -288,9 +316,13 @@ fn select_depots(
 
     if selected.is_empty() {
         return if filter.languages_only {
-            Err(Error::other(format!("Couldn't find any language depots for app {app_id}")))
+            Err(Error::other(format!(
+                "Couldn't find any language depots for app {app_id}"
+            )))
         } else {
-            Err(Error::other(format!("Couldn't find any depots to download for app {app_id}")))
+            Err(Error::other(format!(
+                "Couldn't find any depots to download for app {app_id}"
+            )))
         };
     }
 
@@ -370,19 +402,31 @@ impl UpdateCheckReport {
     }
 
     pub fn up_to_date_count(&self) -> usize {
-        self.entries.iter().filter(|e| e.status == DepotUpdateStatus::UpToDate).count()
+        self.entries
+            .iter()
+            .filter(|e| e.status == DepotUpdateStatus::UpToDate)
+            .count()
     }
 
     pub fn outdated_count(&self) -> usize {
-        self.entries.iter().filter(|e| e.status == DepotUpdateStatus::Outdated).count()
+        self.entries
+            .iter()
+            .filter(|e| e.status == DepotUpdateStatus::Outdated)
+            .count()
     }
 
     pub fn not_installed_count(&self) -> usize {
-        self.entries.iter().filter(|e| e.status == DepotUpdateStatus::NotInstalled).count()
+        self.entries
+            .iter()
+            .filter(|e| e.status == DepotUpdateStatus::NotInstalled)
+            .count()
     }
 
     pub fn no_manifest_count(&self) -> usize {
-        self.entries.iter().filter(|e| e.status == DepotUpdateStatus::NoManifest).count()
+        self.entries
+            .iter()
+            .filter(|e| e.status == DepotUpdateStatus::NoManifest)
+            .count()
     }
 
     pub fn language_updates_count(&self) -> usize {
@@ -397,7 +441,11 @@ impl UpdateCheckReport {
 
         let mut out = String::new();
         if self.app_name.is_empty() {
-            let _ = writeln!(out, "App {} | branch: {} | buildid: {}", self.app_id, self.branch, self.build_id);
+            let _ = writeln!(
+                out,
+                "App {} | branch: {} | buildid: {}",
+                self.app_id, self.branch, self.build_id
+            );
         } else {
             let _ = writeln!(
                 out,
@@ -405,11 +453,23 @@ impl UpdateCheckReport {
                 self.app_id, self.app_name, self.branch, self.build_id
             );
         }
-        let cfg_state = if self.config_found { "found" } else { "not found" };
+        let cfg_state = if self.config_found {
+            "found"
+        } else {
+            "not found"
+        };
         let _ = writeln!(out, "Config: {} ({cfg_state})", self.config_path.display());
         let _ = writeln!(out);
 
-        let headers = ["Depot", "Language", "OS/Arch", "Branch", "Local Manifest", "Remote Manifest", "Status"];
+        let headers = [
+            "Depot",
+            "Language",
+            "OS/Arch",
+            "Branch",
+            "Local Manifest",
+            "Remote Manifest",
+            "Status",
+        ];
         let rows: Vec<[String; 7]> = self
             .entries
             .iter()
@@ -419,8 +479,10 @@ impl UpdateCheckReport {
                     e.language.as_deref().unwrap_or("-").to_string(),
                     format_os_arch(e.oslist.as_deref(), e.osarch.as_deref()),
                     e.branch.clone(),
-                    e.local_manifest.map_or_else(|| "-".to_string(), |m| m.to_string()),
-                    e.remote_manifest.map_or_else(|| "-".to_string(), |m| m.to_string()),
+                    e.local_manifest
+                        .map_or_else(|| "-".to_string(), |m| m.to_string()),
+                    e.remote_manifest
+                        .map_or_else(|| "-".to_string(), |m| m.to_string()),
                     e.status.label().to_string(),
                 ]
             })
@@ -458,26 +520,14 @@ impl UpdateCheckReport {
         write_row(
             &mut out,
             &[
-                &sep[0],
-                &sep[1],
-                &sep[2],
-                &sep[3],
-                &sep[4],
-                &sep[5],
-                &sep[6],
+                &sep[0], &sep[1], &sep[2], &sep[3], &sep[4], &sep[5], &sep[6],
             ],
         );
         for row in &rows {
             write_row(
                 &mut out,
                 &[
-                    &row[0],
-                    &row[1],
-                    &row[2],
-                    &row[3],
-                    &row[4],
-                    &row[5],
-                    &row[6],
+                    &row[0], &row[1], &row[2], &row[3], &row[4], &row[5], &row[6],
                 ],
             );
         }
@@ -494,7 +544,11 @@ impl UpdateCheckReport {
         if no_manifest > 0 {
             let _ = write!(counts, ", {no_manifest} no-manifest");
         }
-        let _ = write!(out, "Summary: {} depot(s) checked ({counts})", self.entries.len());
+        let _ = write!(
+            out,
+            "Summary: {} depot(s) checked ({counts})",
+            self.entries.len()
+        );
         if lang_updates > 0 {
             let _ = write!(out, "; {lang_updates} language depot(s) need update");
         }
@@ -619,7 +673,12 @@ pub fn steam_arch() -> &'static str {
 type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 impl<'a> ContentDownloader<'a> {
-    pub fn new(steam: Arc<SteamClient>, cfg: DownloadConfig, accounts: &'a AccountSettingsStore, cancel: Arc<AtomicBool>) -> Self {
+    pub fn new(
+        steam: Arc<SteamClient>,
+        cfg: DownloadConfig,
+        accounts: &'a AccountSettingsStore,
+        cancel: Arc<AtomicBool>,
+    ) -> Self {
         ContentDownloader {
             steam,
             cfg,
@@ -657,11 +716,16 @@ impl<'a> ContentDownloader<'a> {
         }
         let (tokens, _, denied) = self.steam.pics_access_tokens(&[app_id], &[]).await?;
         if denied.contains(&app_id) {
-            ui::status_println(format_args!("Insufficient privileges to get access token for app {app_id}"));
+            ui::status_println(format_args!(
+                "Insufficient privileges to get access token for app {app_id}"
+            ));
         }
         self.app_tokens.extend(tokens);
         let token = self.app_tokens.get(&app_id).copied().unwrap_or(0);
-        let info = self.steam.pics_product_info(&[(app_id, token)], &[]).await?;
+        let info = self
+            .steam
+            .pics_product_info(&[(app_id, token)], &[])
+            .await?;
         for (id, kv) in info.apps {
             if kv.is_some() {
                 ui::status_println(format_args!("Got AppInfo for {id}"));
@@ -693,7 +757,12 @@ impl<'a> ContentDownloader<'a> {
         Ok(())
     }
 
-    async fn account_has_access(&mut self, app_id: u32, depot_id: u32, is_app_check: bool) -> Result<bool> {
+    async fn account_has_access(
+        &mut self,
+        app_id: u32,
+        depot_id: u32,
+        is_app_check: bool,
+    ) -> Result<bool> {
         let packages: Vec<u32> = if self.steam.is_anonymous() {
             vec![ANON_PACKAGE]
         } else {
@@ -739,7 +808,12 @@ impl<'a> ContentDownloader<'a> {
         node.get("gid").as_u64().or_else(|| node.as_u64())
     }
 
-    fn get_depot_manifest<'s>(&'s mut self, depot_id: u32, app_id: u32, branch: &'s str) -> BoxFut<'s, Result<u64>> {
+    fn get_depot_manifest<'s>(
+        &'s mut self,
+        depot_id: u32,
+        app_id: u32,
+        branch: &'s str,
+    ) -> BoxFut<'s, Result<u64>> {
         Box::pin(async move {
             let depot_key = depot_id.to_string();
             let (manifests_missing, from_app, shared_install, gid, has_manifests) = {
@@ -763,11 +837,17 @@ impl<'a> ContentDownloader<'a> {
             // Shared depots can rely on their parent app for manifests.
             if manifests_missing && let Some(other) = from_app {
                 if other == app_id {
-                    ui::status_println(format_args!("App {app_id}, Depot {depot_id} has depotfromapp of {other}!"));
+                    ui::status_println(format_args!(
+                        "App {app_id}, Depot {depot_id} has depotfromapp of {other}!"
+                    ));
                     return Ok(INVALID_MANIFEST_ID);
                 }
                 self.request_app_info(other, false).await?;
-                let next_branch = if shared_install { DEFAULT_BRANCH } else { branch };
+                let next_branch = if shared_install {
+                    DEFAULT_BRANCH
+                } else {
+                    branch
+                };
                 return self.get_depot_manifest(depot_id, other, next_branch).await;
             }
 
@@ -789,8 +869,14 @@ impl<'a> ContentDownloader<'a> {
             };
 
             if !self.beta_passwords.contains_key(branch) {
-                let (res, keys) = self.steam.check_app_beta_password(app_id, &password).await?;
-                ui::status_println(format_args!("Retrieved {} beta keys with result: {res}", keys.len()));
+                let (res, keys) = self
+                    .steam
+                    .check_app_beta_password(app_id, &password)
+                    .await?;
+                ui::status_println(format_args!(
+                    "Retrieved {} beta keys with result: {res}",
+                    keys.len()
+                ));
                 self.beta_passwords.extend(keys);
                 if !self.beta_passwords.contains_key(branch) {
                     ui::status_println(format_args!(
@@ -804,8 +890,13 @@ impl<'a> ContentDownloader<'a> {
             if !self.private_sections.contains_key(&cache_key) {
                 let hash = self.beta_passwords[branch].clone();
                 let token = self.app_tokens.get(&app_id).copied().unwrap_or(0);
-                let (res, section) = self.steam.pics_private_beta(app_id, token, branch, &hash).await?;
-                ui::status_println(format_args!("Retrieved private beta depot section for {app_id} with result: {res}"));
+                let (res, section) = self
+                    .steam
+                    .pics_private_beta(app_id, token, branch, &hash)
+                    .await?;
+                ui::status_println(format_args!(
+                    "Retrieved private beta depot section for {app_id} with result: {res}"
+                ));
                 self.private_sections
                     .insert(cache_key.clone(), section.unwrap_or_default());
             }
@@ -834,8 +925,12 @@ impl<'a> ContentDownloader<'a> {
             if !res.is_transient() || attempt + 1 >= MAX_DEPOT_KEY_ATTEMPTS {
                 return Ok(None);
             }
-            let delay = cdn::jittered_backoff(attempt + 1, Duration::from_secs(1), Duration::from_secs(30));
-            println!("Retrying depot key for {depot_id} in {:.1}s...", delay.as_secs_f64());
+            let delay =
+                cdn::jittered_backoff(attempt + 1, Duration::from_secs(1), Duration::from_secs(30));
+            println!(
+                "Retrying depot key for {depot_id} in {:.1}s...",
+                delay.as_secs_f64()
+            );
             sleep_or_cancel(delay, &self.cancel).await?;
         }
         Ok(None)
@@ -853,7 +948,13 @@ impl<'a> ContentDownloader<'a> {
         Ok(dir)
     }
 
-    async fn get_depot_info(&mut self, depot_id: u32, app_id: u32, mut manifest_id: u64, branch: &str) -> Result<Option<DepotDownloadInfo>> {
+    async fn get_depot_info(
+        &mut self,
+        depot_id: u32,
+        app_id: u32,
+        mut manifest_id: u64,
+        branch: &str,
+    ) -> Result<Option<DepotDownloadInfo>> {
         if app_id != INVALID_APP_ID {
             self.request_app_info(app_id, false).await?;
         }
@@ -862,15 +963,21 @@ impl<'a> ContentDownloader<'a> {
             return Ok(None);
         }
 
-        let mut branch = depot_effective_branch(self.app_section(app_id, "depots"), depot_id, branch).to_string();
+        let mut branch =
+            depot_effective_branch(self.app_section(app_id, "depots"), depot_id, branch)
+                .to_string();
         if manifest_id == INVALID_MANIFEST_ID {
-            manifest_id = self.get_depot_manifest(depot_id, app_id, &branch.clone()).await?;
+            manifest_id = self
+                .get_depot_manifest(depot_id, app_id, &branch.clone())
+                .await?;
             if manifest_id == INVALID_MANIFEST_ID && !branch.eq_ignore_ascii_case(DEFAULT_BRANCH) {
                 println!(
                     "Warning: Depot {depot_id} does not have branch named \"{branch}\". Trying {DEFAULT_BRANCH} branch."
                 );
                 branch = DEFAULT_BRANCH.to_string();
-                manifest_id = self.get_depot_manifest(depot_id, app_id, &branch.clone()).await?;
+                manifest_id = self
+                    .get_depot_manifest(depot_id, app_id, &branch.clone())
+                    .await?;
             }
             if manifest_id == INVALID_MANIFEST_ID {
                 println!("Depot {depot_id} missing public subsection or manifest section.");
@@ -923,13 +1030,20 @@ impl<'a> ContentDownloader<'a> {
         if self.cancel.load(Ordering::SeqCst) {
             return Err(Error::Cancelled);
         }
-        if self.app_info.get(&app_id).and_then(|v| v.as_ref()).is_none() {
+        if self
+            .app_info
+            .get(&app_id)
+            .and_then(|v| v.as_ref())
+            .is_none()
+        {
             if self.steam.is_anonymous() {
                 ui::status_println(format_args!(
                     "Suggestion: Try logging in with -username or -qr if this app requires account access."
                 ));
             }
-            return Err(Error::other(format!("Unable to retrieve AppInfo for app {app_id}.")));
+            return Err(Error::other(format!(
+                "Unable to retrieve AppInfo for app {app_id}."
+            )));
         }
 
         let selected = select_depots(
@@ -957,19 +1071,18 @@ impl<'a> ContentDownloader<'a> {
             if self.cancel.load(Ordering::SeqCst) {
                 return Err(Error::Cancelled);
             }
-            let mut effective_branch = depot_effective_branch(
-                self.app_section(app_id, "depots"),
-                sel.depot_id,
-                branch,
-            )
-            .to_string();
+            let mut effective_branch =
+                depot_effective_branch(self.app_section(app_id, "depots"), sel.depot_id, branch)
+                    .to_string();
             let remote = if sel.manifest_id != INVALID_MANIFEST_ID {
                 Some(sel.manifest_id)
             } else {
                 let mut gid = self
                     .get_depot_manifest(sel.depot_id, app_id, &effective_branch.clone())
                     .await?;
-                if gid == INVALID_MANIFEST_ID && !effective_branch.eq_ignore_ascii_case(DEFAULT_BRANCH) {
+                if gid == INVALID_MANIFEST_ID
+                    && !effective_branch.eq_ignore_ascii_case(DEFAULT_BRANCH)
+                {
                     effective_branch = DEFAULT_BRANCH.to_string();
                     gid = self
                         .get_depot_manifest(sel.depot_id, app_id, &effective_branch.clone())
@@ -993,7 +1106,10 @@ impl<'a> ContentDownloader<'a> {
             });
         }
 
-        if entries.iter().all(|e| e.status == DepotUpdateStatus::NoManifest) {
+        if entries
+            .iter()
+            .all(|e| e.status == DepotUpdateStatus::NoManifest)
+        {
             return Err(Error::other(format!(
                 "No downloadable manifests found for app {app_id} on branch '{branch}'"
             )));
@@ -1025,10 +1141,16 @@ impl<'a> ContentDownloader<'a> {
         self.request_app_info(app_id, false).await?;
 
         if !self.account_has_access(app_id, app_id, true).await? {
-            if !self.steam.is_anonymous() && self.steam.request_free_license(app_id).await.unwrap_or_else(|e| {
-                println!("Failed to request FreeOnDemand license for app {app_id}: {e}");
-                false
-            }) {
+            if !self.steam.is_anonymous()
+                && self
+                    .steam
+                    .request_free_license(app_id)
+                    .await
+                    .unwrap_or_else(|e| {
+                        println!("Failed to request FreeOnDemand license for app {app_id}: {e}");
+                        false
+                    })
+            {
                 println!("Obtained FreeOnDemand license for app {app_id}");
                 self.request_app_info(app_id, true).await?;
             } else {
@@ -1068,12 +1190,18 @@ impl<'a> ContentDownloader<'a> {
                     low_violence,
                 },
             )?;
-            depot_manifest_ids = selected.into_iter().map(|s| (s.depot_id, s.manifest_id)).collect();
+            depot_manifest_ids = selected
+                .into_iter()
+                .map(|s| (s.depot_id, s.manifest_id))
+                .collect();
         }
 
         let mut infos = Vec::new();
         for (depot_id, manifest_id) in depot_manifest_ids {
-            if let Some(info) = self.get_depot_info(depot_id, app_id, manifest_id, branch).await? {
+            if let Some(info) = self
+                .get_depot_info(depot_id, app_id, manifest_id, branch)
+                .await?
+            {
                 infos.push(info);
             }
         }
@@ -1104,7 +1232,13 @@ impl<'a> ContentDownloader<'a> {
         Ok(())
     }
 
-    fn process_published_file<'s>(&'s mut self, app_id: u32, id: u64, urls: &'s mut Vec<(String, String)>, content_ids: &'s mut Vec<u64>) -> BoxFut<'s, Result<()>> {
+    fn process_published_file<'s>(
+        &'s mut self,
+        app_id: u32,
+        id: u64,
+        urls: &'s mut Vec<(String, String)>,
+        content_ids: &'s mut Vec<u64>,
+    ) -> BoxFut<'s, Result<()>> {
         Box::pin(async move {
             let details = self.steam.published_file_details(app_id, id).await?;
             let file_type = details.file_type();
@@ -1115,14 +1249,19 @@ impl<'a> ContentDownloader<'a> {
                 }
             } else if SUPPORTED_WORKSHOP_TYPES.contains(&file_type) {
                 if !details.file_url().is_empty() {
-                    urls.push((details.filename().to_string(), details.file_url().to_string()));
+                    urls.push((
+                        details.filename().to_string(),
+                        details.file_url().to_string(),
+                    ));
                 } else if details.hcontent_file() > 0 {
                     content_ids.push(details.hcontent_file());
                 } else {
                     println!("Unable to locate manifest ID for published file {id}");
                 }
             } else {
-                println!("Published file {id} has unsupported file type {file_type}. Skipping file");
+                println!(
+                    "Published file {id} has unsupported file type {file_type}. Skipping file"
+                );
             }
             Ok(())
         })
@@ -1138,8 +1277,17 @@ impl<'a> ContentDownloader<'a> {
         match details.filter(|d| !d.url().is_empty()) {
             Some(d) => self.download_web_file(app_id, d.filename(), d.url()).await,
             None => {
-                self.download_app(app_id, vec![(app_id, ugc_id)], DEFAULT_BRANCH, None, None, None, false, true)
-                    .await
+                self.download_app(
+                    app_id,
+                    vec![(app_id, ugc_id)],
+                    DEFAULT_BRANCH,
+                    None,
+                    None,
+                    None,
+                    false,
+                    true,
+                )
+                .await
             }
         }
     }
@@ -1181,7 +1329,8 @@ impl<'a> ContentDownloader<'a> {
         }
         let config_root = self.config_root();
         fs::create_dir_all(config_root.join(CONFIG_DIR))?;
-        let mut depot_config = DepotConfigStore::load(config_root.join(CONFIG_DIR).join("depot.config"))?;
+        let mut depot_config =
+            DepotConfigStore::load(config_root.join(CONFIG_DIR).join("depot.config"))?;
 
         let pool = CdnPool::new(
             self.steam.clone(),
@@ -1193,13 +1342,19 @@ impl<'a> ContentDownloader<'a> {
         .await?;
         tracing::debug!(
             "CDN endpoints: {}",
-            pool.endpoints().iter().map(|e| e.label()).collect::<Vec<_>>().join(", ")
+            pool.endpoints()
+                .iter()
+                .map(|e| e.label())
+                .collect::<Vec<_>>()
+                .join(", ")
         );
 
         // Fetch all manifests concurrently.
         let mut last_ids = Vec::new();
         for d in &depots {
-            let last = depot_config.installed_manifest(d.depot_id).unwrap_or(INVALID_MANIFEST_ID);
+            let last = depot_config
+                .installed_manifest(d.depot_id)
+                .unwrap_or(INVALID_MANIFEST_ID);
             last_ids.push(last);
             if !self.cfg.manifest_only {
                 // If we exit early this forces a full validation next run.
@@ -1292,7 +1447,11 @@ impl<'a> ContentDownloader<'a> {
                     p.manifest.files.iter().map(|f| f.name.as_str()).collect()
                 };
                 for f in &prev.files {
-                    let included = self.cfg.file_filter.as_ref().is_none_or(|ff| ff.matches(&f.name));
+                    let included = self
+                        .cfg
+                        .file_filter
+                        .as_ref()
+                        .is_none_or(|ff| ff.matches(&f.name));
                     let kept = if use_all {
                         all_names.contains(&f.name)
                     } else {
@@ -1416,7 +1575,9 @@ impl<'a> ContentDownloader<'a> {
             for r in planned {
                 let pf = r?;
                 if pf.lazy_create || pf.defer_create {
-                    *required_bytes_by_dir.entry(install_dir.to_path_buf()).or_insert(0) += pf.file_size;
+                    *required_bytes_by_dir
+                        .entry(install_dir.to_path_buf())
+                        .or_insert(0) += pf.file_size;
                 }
                 if !pf.needed.is_empty() {
                     files.push(FileTask {
@@ -1462,7 +1623,14 @@ impl<'a> ContentDownloader<'a> {
             }
         }
 
-        let stats = engine::run_with_pool(pool, tasks, self.cfg.engine.clone(), cpu, self.cancel.clone()).await?;
+        let stats = engine::run_with_pool(
+            pool,
+            tasks,
+            self.cfg.engine.clone(),
+            cpu,
+            self.cancel.clone(),
+        )
+        .await?;
 
         let mut total_c = 0;
         let mut total_u = 0;
@@ -1502,15 +1670,16 @@ async fn obtain_manifests(
     println!("Processing depot {}", depot.depot_id);
     let config_dir = depot.install_dir.join(CONFIG_DIR);
 
-    let load = |id: u64, warn: bool| match DepotManifest::load_from_dir(&config_dir, depot.depot_id, id) {
-        Ok(m) => m,
-        Err(e) => {
-            if warn {
-                println!("{e}");
+    let load =
+        |id: u64, warn: bool| match DepotManifest::load_from_dir(&config_dir, depot.depot_id, id) {
+            Ok(m) => m,
+            Err(e) => {
+                if warn {
+                    println!("{e}");
+                }
+                None
             }
-            None
-        }
-    };
+        };
 
     let old = if last_manifest_id != INVALID_MANIFEST_ID {
         load(last_manifest_id, last_manifest_id != depot.manifest_id)
@@ -1521,11 +1690,17 @@ async fn obtain_manifests(
     if last_manifest_id == depot.manifest_id
         && let Some(old) = old
     {
-        println!("Already have manifest {} for depot {}.", depot.manifest_id, depot.depot_id);
+        println!(
+            "Already have manifest {} for depot {}.",
+            depot.manifest_id, depot.depot_id
+        );
         return Ok((old, None, true));
     }
     if let Some(m) = load(depot.manifest_id, true) {
-        println!("Already have manifest {} for depot {}.", depot.manifest_id, depot.depot_id);
+        println!(
+            "Already have manifest {} for depot {}.",
+            depot.manifest_id, depot.depot_id
+        );
         return Ok((m, old, false));
     }
 
@@ -1543,15 +1718,27 @@ async fn obtain_manifests(
         }
         if code == 0 || code_time.is_none_or(|t| t.elapsed() >= Duration::from_secs(5 * 60)) {
             let (res, new_code) = steam
-                .manifest_request_code(depot.depot_id, depot.app_id, depot.manifest_id, &depot.branch)
+                .manifest_request_code(
+                    depot.depot_id,
+                    depot.app_id,
+                    depot.manifest_id,
+                    &depot.branch,
+                )
                 .await?;
             if !res.is_ok() && res.is_transient() {
                 last_err = Some(Error::steam(
                     res,
-                    format!("Failed to get manifest request code for depot {}", depot.depot_id),
+                    format!(
+                        "Failed to get manifest request code for depot {}",
+                        depot.depot_id
+                    ),
                 ));
                 if attempt + 1 < MAX_MANIFEST_ATTEMPTS {
-                    let delay = cdn::jittered_backoff(attempt + 1, Duration::from_secs(1), Duration::from_secs(30));
+                    let delay = cdn::jittered_backoff(
+                        attempt + 1,
+                        Duration::from_secs(1),
+                        Duration::from_secs(30),
+                    );
                     println!(
                         "Manifest request code for depot {} returned {res}; retrying in {:.1}s...",
                         depot.depot_id,
@@ -1570,7 +1757,9 @@ async fn obtain_manifests(
                     depot.depot_id, depot.app_id, depot.manifest_id
                 );
                 if anonymous {
-                    println!("Suggestion: Try logging in with -username as old manifests may not be available for anonymous accounts.");
+                    println!(
+                        "Suggestion: Try logging in with -username as old manifests may not be available for anonymous accounts."
+                    );
                 }
                 return Err(Error::other(format!(
                     "Unable to download manifest {} for depot {}",
@@ -1583,23 +1772,31 @@ async fn obtain_manifests(
             );
         }
 
-        let path = format!("depot/{}/manifest/{}/5/{code}", depot.depot_id, depot.manifest_id);
+        let path = format!(
+            "depot/{}/manifest/{}/5/{code}",
+            depot.depot_id, depot.manifest_id
+        );
         match pool.download(depot_ref, &path, None, Vec::new()).await {
             Ok((zip, endpoint)) => {
                 let key = depot.key;
                 let dir_for_save = config_dir.clone();
-                let parsed = tokio::task::spawn_blocking(move || -> Result<(DepotManifest, Option<Error>)> {
-                    let mut m = DepotManifest::from_cdn_zip(&zip)?;
-                    m.decrypt_filenames(&key)?;
-                    let save_err = m.save_to_dir(&dir_for_save).err();
-                    Ok((m, save_err))
-                })
+                let parsed = tokio::task::spawn_blocking(
+                    move || -> Result<(DepotManifest, Option<Error>)> {
+                        let mut m = DepotManifest::from_cdn_zip(&zip)?;
+                        m.decrypt_filenames(&key)?;
+                        let save_err = m.save_to_dir(&dir_for_save).err();
+                        Ok((m, save_err))
+                    },
+                )
                 .await
                 .map_err(|e| Error::other(format!("manifest parse task failed: {e}")))?;
                 match parsed {
                     Ok((m, save_err)) => {
                         if let Some(e) = save_err {
-                            println!("Warning: failed to cache manifest {}: {e}", depot.manifest_id);
+                            println!(
+                                "Warning: failed to cache manifest {}: {e}",
+                                depot.manifest_id
+                            );
                         }
                         return Ok((m, old, false));
                     }
@@ -1630,7 +1827,8 @@ async fn obtain_manifests(
         }
 
         if attempt + 1 < MAX_MANIFEST_ATTEMPTS {
-            let delay = cdn::jittered_backoff(attempt + 1, Duration::from_secs(1), Duration::from_secs(30));
+            let delay =
+                cdn::jittered_backoff(attempt + 1, Duration::from_secs(1), Duration::from_secs(30));
             println!(
                 "Retrying manifest download for depot {} in {:.1}s...",
                 depot.depot_id,
@@ -1648,14 +1846,19 @@ async fn obtain_manifests(
 }
 
 fn native_name(name: &str) -> String {
-    if cfg!(windows) { name.replace('/', "\\") } else { name.to_string() }
+    if cfg!(windows) {
+        name.replace('/', "\\")
+    } else {
+        name.to_string()
+    }
 }
 
 fn dump_manifest(depot: &DepotDownloadInfo, manifest: &DepotManifest) -> Result<()> {
     use std::fmt::Write as _;
-    let path = depot
-        .install_dir
-        .join(format!("manifest_{}_{}.txt", depot.depot_id, depot.manifest_id));
+    let path = depot.install_dir.join(format!(
+        "manifest_{}_{}.txt",
+        depot.depot_id, depot.manifest_id
+    ));
     let mut s = String::new();
     let _ = writeln!(s, "Content Manifest for Depot {} ", depot.depot_id);
     let _ = writeln!(s);
@@ -1666,12 +1869,23 @@ fn dump_manifest(depot: &DepotDownloadInfo, manifest: &DepotManifest) -> Result<
         format_unix_time(manifest.creation_time)
     );
     let _ = writeln!(s, "Total number of files  : {} ", manifest.files.len());
-    let _ = writeln!(s, "Total number of chunks : {} ", manifest.unique_chunk_count());
-    let _ = writeln!(s, "Total bytes on disk    : {} ", manifest.total_uncompressed);
+    let _ = writeln!(
+        s,
+        "Total number of chunks : {} ",
+        manifest.unique_chunk_count()
+    );
+    let _ = writeln!(
+        s,
+        "Total bytes on disk    : {} ",
+        manifest.total_uncompressed
+    );
     let _ = writeln!(s, "Total bytes compressed : {} ", manifest.total_compressed);
     let _ = writeln!(s);
     let _ = writeln!(s);
-    let _ = writeln!(s, "          Size Chunks File SHA                                 Flags Name");
+    let _ = writeln!(
+        s,
+        "          Size Chunks File SHA                                 Flags Name"
+    );
     for f in &manifest.files {
         let _ = writeln!(
             s,
@@ -1703,30 +1917,35 @@ mod tests {
 
     #[test]
     fn tool_parent_app_grants_app_access_only() {
-        let tool = KeyValue::parse_text(
-            br#""appinfo" { "common" { "type" "Tool" "parent" "570" } }"#,
-        )
-        .unwrap();
-        let pkg_parent = KeyValue::parse_text(
-            br#""pkg" { "appids" { "0" "570" } "depotids" {} }"#,
-        )
-        .unwrap();
+        let tool =
+            KeyValue::parse_text(br#""appinfo" { "common" { "type" "Tool" "parent" "570" } }"#)
+                .unwrap();
+        let pkg_parent =
+            KeyValue::parse_text(br#""pkg" { "appids" { "0" "570" } "depotids" {} }"#).unwrap();
         let common = tool.find("common");
 
         assert!(packages_grant_access([&pkg_parent], common, 316570, true));
         assert!(!packages_grant_access([&pkg_parent], common, 571, false));
 
-        let game = KeyValue::parse_text(
-            br#""appinfo" { "common" { "type" "Game" "parent" "570" } }"#,
-        )
-        .unwrap();
-        assert!(!packages_grant_access([&pkg_parent], game.find("common"), 316570, true));
+        let game =
+            KeyValue::parse_text(br#""appinfo" { "common" { "type" "Game" "parent" "570" } }"#)
+                .unwrap();
+        assert!(!packages_grant_access(
+            [&pkg_parent],
+            game.find("common"),
+            316570,
+            true
+        ));
 
-        let no_parent = KeyValue::parse_text(
-            br#""appinfo" { "common" { "type" "Tool" "parent" "0" } }"#,
-        )
-        .unwrap();
-        assert!(!packages_grant_access([&pkg_parent], no_parent.find("common"), 316570, true));
+        let no_parent =
+            KeyValue::parse_text(br#""appinfo" { "common" { "type" "Tool" "parent" "0" } }"#)
+                .unwrap();
+        assert!(!packages_grant_access(
+            [&pkg_parent],
+            no_parent.find("common"),
+            316570,
+            true
+        ));
 
         let pkg_direct = KeyValue::parse_text(
             br#""pkg" { "appids" { "0" "316570" } "depotids" { "0" "571" } }"#,
@@ -1739,7 +1958,12 @@ mod tests {
             br#""appinfo" { "common" { "type" "Tool" "FreeToDownload" "1" } }"#,
         )
         .unwrap();
-        assert!(packages_grant_access(std::iter::empty(), free.find("common"), 316570, true));
+        assert!(packages_grant_access(
+            std::iter::empty(),
+            free.find("common"),
+            316570,
+            true
+        ));
     }
 
     #[test]
@@ -1756,11 +1980,26 @@ mod tests {
         )
         .unwrap();
         let depots = app.find("depots");
-        assert_eq!(depot_effective_branch(depots, 228988, "public_beta"), DEFAULT_BRANCH);
-        assert_eq!(depot_effective_branch(depots, 228989, "public_beta"), DEFAULT_BRANCH);
-        assert_eq!(depot_effective_branch(depots, 1001, "public_beta"), "public_beta");
-        assert_eq!(depot_effective_branch(depots, 1002, "public_beta"), "public_beta");
-        assert_eq!(depot_effective_branch(None, 228988, "public_beta"), "public_beta");
+        assert_eq!(
+            depot_effective_branch(depots, 228988, "public_beta"),
+            DEFAULT_BRANCH
+        );
+        assert_eq!(
+            depot_effective_branch(depots, 228989, "public_beta"),
+            DEFAULT_BRANCH
+        );
+        assert_eq!(
+            depot_effective_branch(depots, 1001, "public_beta"),
+            "public_beta"
+        );
+        assert_eq!(
+            depot_effective_branch(depots, 1002, "public_beta"),
+            "public_beta"
+        );
+        assert_eq!(
+            depot_effective_branch(None, 228988, "public_beta"),
+            "public_beta"
+        );
     }
 
     #[tokio::test]
@@ -1826,7 +2065,10 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(specific_lang.iter().map(|d| d.depot_id).collect::<Vec<_>>(), vec![1003]);
+        assert_eq!(
+            specific_lang.iter().map(|d| d.depot_id).collect::<Vec<_>>(),
+            vec![1003]
+        );
 
         let explicit = select_depots(
             depots,
@@ -1848,51 +2090,67 @@ mod tests {
         assert_eq!(explicit[0].language.as_deref(), Some("schinese"));
         assert!(explicit[1].shared_install);
 
-        assert!(select_depots(
-            depots,
-            730,
-            &[(9999, INVALID_MANIFEST_ID)],
-            DepotFilter {
-                os: "windows",
-                arch: "64",
-                language: "english",
-                all_platforms: false,
-                all_archs: false,
-                all_languages: false,
-                languages_only: false,
-                low_violence: false,
-            },
-        )
-        .is_err());
+        assert!(
+            select_depots(
+                depots,
+                730,
+                &[(9999, INVALID_MANIFEST_ID)],
+                DepotFilter {
+                    os: "windows",
+                    arch: "64",
+                    language: "english",
+                    all_platforms: false,
+                    all_archs: false,
+                    all_languages: false,
+                    languages_only: false,
+                    low_violence: false,
+                },
+            )
+            .is_err()
+        );
 
-        assert!(select_depots(
-            depots,
-            730,
-            &[],
-            DepotFilter {
-                os: "macos",
-                arch: "64",
-                language: "english",
-                all_platforms: false,
-                all_archs: false,
-                all_languages: true,
-                languages_only: true,
-                low_violence: false,
-            },
-        )
-        .is_err());
+        assert!(
+            select_depots(
+                depots,
+                730,
+                &[],
+                DepotFilter {
+                    os: "macos",
+                    arch: "64",
+                    language: "english",
+                    all_platforms: false,
+                    all_archs: false,
+                    all_languages: true,
+                    languages_only: true,
+                    low_violence: false,
+                },
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn classify_depot_update_covers_all_states() {
-        assert_eq!(classify_depot_update(Some(10), Some(10)), DepotUpdateStatus::UpToDate);
-        assert_eq!(classify_depot_update(Some(10), Some(20)), DepotUpdateStatus::Outdated);
-        assert_eq!(classify_depot_update(None, Some(20)), DepotUpdateStatus::NotInstalled);
+        assert_eq!(
+            classify_depot_update(Some(10), Some(10)),
+            DepotUpdateStatus::UpToDate
+        );
+        assert_eq!(
+            classify_depot_update(Some(10), Some(20)),
+            DepotUpdateStatus::Outdated
+        );
+        assert_eq!(
+            classify_depot_update(None, Some(20)),
+            DepotUpdateStatus::NotInstalled
+        );
         assert_eq!(
             classify_depot_update(Some(INVALID_MANIFEST_ID), Some(20)),
             DepotUpdateStatus::NotInstalled
         );
-        assert_eq!(classify_depot_update(Some(10), None), DepotUpdateStatus::NoManifest);
+        assert_eq!(
+            classify_depot_update(Some(10), None),
+            DepotUpdateStatus::NoManifest
+        );
         assert_eq!(
             classify_depot_update(Some(10), Some(INVALID_MANIFEST_ID)),
             DepotUpdateStatus::NoManifest
@@ -1949,8 +2207,14 @@ mod tests {
         assert_eq!(report.language_updates_count(), 2);
 
         let text = report.format_summary();
-        assert!(text.contains("App 730 (Counter-Strike 2) | branch: public | buildid: 12345"), "{text}");
-        assert!(text.contains("Config: .DepotDownloader/depot.config (found)"), "{text}");
+        assert!(
+            text.contains("App 730 (Counter-Strike 2) | branch: public | buildid: 12345"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Config: .DepotDownloader/depot.config (found)"),
+            "{text}"
+        );
         assert!(text.contains("732"), "{text}");
         assert!(text.contains("schinese"), "{text}");
         assert!(text.contains("windows/64"), "{text}");

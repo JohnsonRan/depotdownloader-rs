@@ -2,7 +2,9 @@
 //! to the CBC/PKCS#7 ciphertext. Used for depot chunks and manifest filenames.
 
 use aes::Aes256Dec;
-use aes::cipher::{Array, BlockCipherDecrypt, BlockModeDecrypt, InnerIvInit, KeyInit, block_padding::Pkcs7};
+use aes::cipher::{
+    Array, BlockCipherDecrypt, BlockModeDecrypt, InnerIvInit, KeyInit, block_padding::Pkcs7,
+};
 
 use crate::error::{Error, Result};
 
@@ -95,7 +97,9 @@ mod tests {
     #[test]
     fn wrong_key_fails_or_differs() {
         let ct = encrypt(b"hello world", &[1u8; 32], [9u8; 16]);
-        if let Ok(p) = symmetric_decrypt(&ct, &[2u8; 32]) { assert_ne!(p, b"hello world") }
+        if let Ok(p) = symmetric_decrypt(&ct, &[2u8; 32]) {
+            assert_ne!(p, b"hello world")
+        }
     }
 
     #[test]

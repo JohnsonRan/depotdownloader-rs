@@ -12,7 +12,7 @@ use parking_lot::{Mutex, RwLock};
 use tokio::sync::{Notify, mpsc};
 
 use super::auth::{self, AuthOptions};
-use super::connection::{CmConnection, DEFAULT_JOB_TIMEOUT, Packet, PROTOCOL_VERSION};
+use super::connection::{CmConnection, DEFAULT_JOB_TIMEOUT, PROTOCOL_VERSION, Packet};
 use super::directory;
 use super::emsg;
 use super::eresult::EResult;
@@ -30,7 +30,10 @@ const PICS_TIMEOUT: Duration = Duration::from_secs(60);
 #[derive(Clone)]
 pub enum Credentials {
     Anonymous,
-    User { account: String, refresh_token: String },
+    User {
+        account: String,
+        refresh_token: String,
+    },
 }
 
 pub struct LoginOptions {
@@ -108,7 +111,11 @@ fn should_save_login_token(remember_password: bool, use_qr: bool) -> bool {
 
 impl SteamClient {
     /// Connect, authenticate (prompting on the console when needed) and log on.
-    pub async fn login(http: reqwest::Client, opts: LoginOptions, accounts: &mut AccountSettingsStore) -> Result<Arc<SteamClient>> {
+    pub async fn login(
+        http: reqwest::Client,
+        opts: LoginOptions,
+        accounts: &mut AccountSettingsStore,
+    ) -> Result<Arc<SteamClient>> {
         ui::status_print(format_args!("Connecting to Steam3..."));
         let servers = directory::websocket_servers(&http, opts.cell_id).await;
         let (mut conn, mut events, mut index) = connect_any(&servers, 0).await?;
@@ -124,7 +131,10 @@ impl SteamClient {
         let mut creds = if opts.use_qr {
             None
         } else if let Some(user) = &opts.username {
-            match accounts.login_token(user).filter(|_| opts.remember_password) {
+            match accounts
+                .login_token(user)
+                .filter(|_| opts.remember_password)
+            {
                 Some(tok) => {
                     creds_from_store = true;
                     Some(Credentials::User {
@@ -174,7 +184,11 @@ impl SteamClient {
                             conn.close();
                             continue;
                         }
-                        Err(e) => return Err(Error::other(format!("Failed to authenticate with Steam: {e}"))),
+                        Err(e) => {
+                            return Err(Error::other(format!(
+                                "Failed to authenticate with Steam: {e}"
+                            )));
+                        }
                     };
                     if opts.use_qr {
                         ui::status_println(format_args!(
@@ -184,7 +198,8 @@ impl SteamClient {
                     }
                     accounts.set_guard_data(&result.account_name, result.new_guard_data.clone());
                     if should_save_login_token(opts.remember_password, opts.use_qr) {
-                        accounts.set_login_token(&result.account_name, result.refresh_token.clone());
+                        accounts
+                            .set_login_token(&result.account_name, result.refresh_token.clone());
                     }
                     accounts.save();
                     creds_from_store = false;
@@ -198,11 +213,16 @@ impl SteamClient {
             };
 
             match &current {
-                Credentials::Anonymous => ui::status_print(format_args!("Logging anonymously into Steam3...")),
-                Credentials::User { account, .. } => ui::status_print(format_args!("Logging '{account}' into Steam3...")),
+                Credentials::Anonymous => {
+                    ui::status_print(format_args!("Logging anonymously into Steam3..."))
+                }
+                Credentials::User { account, .. } => {
+                    ui::status_print(format_args!("Logging '{account}' into Steam3..."))
+                }
             }
 
-            let resp = match logon(&conn, &mut events, &current, opts.login_id, opts.cell_id).await {
+            let resp = match logon(&conn, &mut events, &current, opts.login_id, opts.cell_id).await
+            {
                 Ok(r) => r,
                 Err(Error::Disconnected) | Err(Error::Timeout(_)) => {
                     ui::status_println(format_args!(" connection lost, retrying"));
@@ -215,7 +235,9 @@ impl SteamClient {
             let result = EResult(body.eresult());
 
             if result == EResult::TRY_ANOTHER_CM {
-                ui::status_println(format_args!(" Retrying Steam3 connection (TryAnotherCM)..."));
+                ui::status_println(format_args!(
+                    " Retrying Steam3 connection (TryAnotherCM)..."
+                ));
                 conn.close();
                 continue;
             }
@@ -251,7 +273,10 @@ impl SteamClient {
             ui::status_println(format_args!(" Done!"));
 
             let cell_id = if opts.cell_id == 0 {
-                ui::status_println(format_args!("Using Steam3 suggested CellID: {}", body.cell_id()));
+                ui::status_println(format_args!(
+                    "Using Steam3 suggested CellID: {}",
+                    body.cell_id()
+                ));
                 body.cell_id()
             } else {
                 opts.cell_id
@@ -280,14 +305,23 @@ impl SteamClient {
         }
     }
 
-    fn after_logon(self: &Arc<Self>, conn: &Arc<CmConnection>, packet: &Packet, body: &CMsgClientLogonResponse, events: mpsc::UnboundedReceiver<Packet>) {
+    fn after_logon(
+        self: &Arc<Self>,
+        conn: &Arc<CmConnection>,
+        packet: &Packet,
+        body: &CMsgClientLogonResponse,
+        events: mpsc::UnboundedReceiver<Packet>,
+    ) {
         let steamid = packet
             .header
             .steamid
             .filter(|&s| s != 0)
             .unwrap_or(body.client_supplied_steamid());
         conn.set_session(steamid, packet.header.client_sessionid());
-        let hb = body.heartbeat_seconds().max(body.legacy_out_of_game_heartbeat_seconds()).max(9);
+        let hb = body
+            .heartbeat_seconds()
+            .max(body.legacy_out_of_game_heartbeat_seconds())
+            .max(9);
         conn.spawn_heartbeat(Duration::from_secs(hb as u64));
         let weak = Arc::downgrade(self);
         tokio::spawn(event_pump(weak, events));
@@ -403,7 +437,11 @@ impl SteamClient {
         Err(last)
     }
 
-    async fn service<Req, Resp>(self: &Arc<Self>, method: &'static str, req: Req) -> Result<(EResult, Resp)>
+    async fn service<Req, Resp>(
+        self: &Arc<Self>,
+        method: &'static str,
+        req: Req,
+    ) -> Result<(EResult, Resp)>
     where
         Req: prost::Message + Clone + 'static,
         Resp: prost::Message + Default + 'static,
@@ -422,7 +460,11 @@ impl SteamClient {
     {
         self.with_conn(|conn| {
             let req = req.clone();
-            async move { conn.job::<Resp>(emsg, &req, resp_emsg, DEFAULT_JOB_TIMEOUT).await.map(|(_, r)| r) }
+            async move {
+                conn.job::<Resp>(emsg, &req, resp_emsg, DEFAULT_JOB_TIMEOUT)
+                    .await
+                    .map(|(_, r)| r)
+            }
         })
         .await
     }
@@ -430,7 +472,11 @@ impl SteamClient {
     // ---- PICS ----
 
     /// Returns (app tokens, package tokens, denied app ids).
-    pub async fn pics_access_tokens(self: &Arc<Self>, apps: &[u32], packages: &[u32]) -> Result<(HashMap<u32, u64>, HashMap<u32, u64>, Vec<u32>)> {
+    pub async fn pics_access_tokens(
+        self: &Arc<Self>,
+        apps: &[u32],
+        packages: &[u32],
+    ) -> Result<(HashMap<u32, u64>, HashMap<u32, u64>, Vec<u32>)> {
         let resp: CMsgClientPicsAccessTokenResponse = self
             .job(
                 emsg::CLIENT_PICS_ACCESS_TOKEN_REQUEST,
@@ -441,27 +487,43 @@ impl SteamClient {
                 emsg::CLIENT_PICS_ACCESS_TOKEN_RESPONSE,
             )
             .await?;
-        let app_tokens = resp.app_access_tokens.iter().map(|t| (t.appid(), t.access_token())).collect();
-        let pkg_tokens = resp.package_access_tokens.iter().map(|t| (t.packageid(), t.access_token())).collect();
+        let app_tokens = resp
+            .app_access_tokens
+            .iter()
+            .map(|t| (t.appid(), t.access_token()))
+            .collect();
+        let pkg_tokens = resp
+            .package_access_tokens
+            .iter()
+            .map(|t| (t.packageid(), t.access_token()))
+            .collect();
         Ok((app_tokens, pkg_tokens, resp.app_denied_tokens))
     }
 
-    pub async fn pics_product_info(self: &Arc<Self>, apps: &[(u32, u64)], packages: &[(u32, u64)]) -> Result<ProductInfo> {
+    pub async fn pics_product_info(
+        self: &Arc<Self>,
+        apps: &[(u32, u64)],
+        packages: &[(u32, u64)],
+    ) -> Result<ProductInfo> {
         let req = CMsgClientPicsProductInfoRequest {
             apps: apps
                 .iter()
-                .map(|&(appid, token)| c_msg_client_pics_product_info_request::AppInfo {
-                    appid: Some(appid),
-                    access_token: Some(token),
-                    only_public_obsolete: Some(false),
-                })
+                .map(
+                    |&(appid, token)| c_msg_client_pics_product_info_request::AppInfo {
+                        appid: Some(appid),
+                        access_token: Some(token),
+                        only_public_obsolete: Some(false),
+                    },
+                )
                 .collect(),
             packages: packages
                 .iter()
-                .map(|&(id, token)| c_msg_client_pics_product_info_request::PackageInfo {
-                    packageid: Some(id),
-                    access_token: Some(token),
-                })
+                .map(
+                    |&(id, token)| c_msg_client_pics_product_info_request::PackageInfo {
+                        packageid: Some(id),
+                        access_token: Some(token),
+                    },
+                )
                 .collect(),
             meta_data_only: Some(false),
             ..Default::default()
@@ -489,7 +551,10 @@ impl SteamClient {
                             match KeyValue::parse_binary(&buf[4..]) {
                                 Ok(kv) => Some(kv),
                                 Err(e) => {
-                                    tracing::debug!("failed to parse package {}: {e}", pkg.packageid());
+                                    tracing::debug!(
+                                        "failed to parse package {}: {e}",
+                                        pkg.packageid()
+                                    );
                                     None
                                 }
                             }
@@ -515,14 +580,20 @@ impl SteamClient {
         let resp: CMsgClientRequestFreeLicenseResponse = self
             .job(
                 emsg::CLIENT_REQUEST_FREE_LICENSE,
-                CMsgClientRequestFreeLicense { appids: vec![app_id] },
+                CMsgClientRequestFreeLicense {
+                    appids: vec![app_id],
+                },
                 emsg::CLIENT_REQUEST_FREE_LICENSE_RESPONSE,
             )
             .await?;
         Ok(resp.granted_appids.contains(&app_id))
     }
 
-    pub async fn depot_decryption_key(self: &Arc<Self>, depot_id: u32, app_id: u32) -> Result<(EResult, Option<[u8; 32]>)> {
+    pub async fn depot_decryption_key(
+        self: &Arc<Self>,
+        depot_id: u32,
+        app_id: u32,
+    ) -> Result<(EResult, Option<[u8; 32]>)> {
         let resp: CMsgClientGetDepotDecryptionKeyResponse = self
             .job(
                 emsg::CLIENT_GET_DEPOT_DECRYPTION_KEY,
@@ -542,7 +613,11 @@ impl SteamClient {
     }
 
     /// Returns beta branch name -> password hash.
-    pub async fn check_app_beta_password(self: &Arc<Self>, app_id: u32, password: &str) -> Result<(EResult, HashMap<String, Vec<u8>>)> {
+    pub async fn check_app_beta_password(
+        self: &Arc<Self>,
+        app_id: u32,
+        password: &str,
+    ) -> Result<(EResult, HashMap<String, Vec<u8>>)> {
         let resp: CMsgClientCheckAppBetaPasswordResponse = self
             .job(
                 emsg::CLIENT_CHECK_APP_BETA_PASSWORD,
@@ -557,12 +632,23 @@ impl SteamClient {
         let map = resp
             .betapasswords
             .iter()
-            .filter_map(|b| Some((b.betaname().to_string(), hex::decode(b.betapassword()).ok()?)))
+            .filter_map(|b| {
+                Some((
+                    b.betaname().to_string(),
+                    hex::decode(b.betapassword()).ok()?,
+                ))
+            })
             .collect();
         Ok((EResult(resp.eresult()), map))
     }
 
-    pub async fn pics_private_beta(self: &Arc<Self>, app_id: u32, access_token: u64, branch: &str, password_hash: &[u8]) -> Result<(EResult, Option<KeyValue>)> {
+    pub async fn pics_private_beta(
+        self: &Arc<Self>,
+        app_id: u32,
+        access_token: u64,
+        branch: &str,
+        password_hash: &[u8],
+    ) -> Result<(EResult, Option<KeyValue>)> {
         let resp: CMsgClientPicsPrivateBetaResponse = self
             .job(
                 emsg::CLIENT_PICS_PRIVATE_BETA_REQUEST,
@@ -617,7 +703,13 @@ impl SteamClient {
             .collect())
     }
 
-    pub async fn manifest_request_code(self: &Arc<Self>, depot_id: u32, app_id: u32, manifest_id: u64, branch: &str) -> Result<(EResult, u64)> {
+    pub async fn manifest_request_code(
+        self: &Arc<Self>,
+        depot_id: u32,
+        app_id: u32,
+        manifest_id: u64,
+        branch: &str,
+    ) -> Result<(EResult, u64)> {
         let branch = (!branch.eq_ignore_ascii_case("public")).then(|| branch.to_string());
         let (res, resp): (_, CContentServerDirectoryGetManifestRequestCodeResponse) = self
             .service(
@@ -638,7 +730,12 @@ impl SteamClient {
     }
 
     /// Returns (result, token, expiration unix time).
-    pub async fn cdn_auth_token(self: &Arc<Self>, app_id: u32, depot_id: u32, host: &str) -> Result<(EResult, String, u32)> {
+    pub async fn cdn_auth_token(
+        self: &Arc<Self>,
+        app_id: u32,
+        depot_id: u32,
+        host: &str,
+    ) -> Result<(EResult, String, u32)> {
         let (res, resp): (_, CContentServerDirectoryGetCdnAuthTokenResponse) = self
             .service(
                 "ContentServerDirectory.GetCDNAuthToken#1",
@@ -654,7 +751,11 @@ impl SteamClient {
 
     // ---- Workshop / UGC ----
 
-    pub async fn published_file_details(self: &Arc<Self>, app_id: u32, published_file_id: u64) -> Result<PublishedFileDetails> {
+    pub async fn published_file_details(
+        self: &Arc<Self>,
+        app_id: u32,
+        published_file_id: u64,
+    ) -> Result<PublishedFileDetails> {
         let (res, resp): (_, CPublishedFileGetDetailsResponse) = self
             .service(
                 "PublishedFile.GetDetails#1",
@@ -672,10 +773,11 @@ impl SteamClient {
                 format!("Failed to retrieve file details for pubfile {published_file_id}"),
             ));
         }
-        resp.publishedfiledetails
-            .into_iter()
-            .next()
-            .ok_or_else(|| Error::other(format!("No details returned for pubfile {published_file_id}")))
+        resp.publishedfiledetails.into_iter().next().ok_or_else(|| {
+            Error::other(format!(
+                "No details returned for pubfile {published_file_id}"
+            ))
+        })
     }
 
     /// Returns `None` when the UGC handle is not a cloud file (it is then a depot manifest).
@@ -693,7 +795,10 @@ impl SteamClient {
             return Ok(None);
         }
         if !res.is_ok() {
-            return Err(Error::steam(res, format!("Failed to retrieve UGC details for {ugc_id}")));
+            return Err(Error::steam(
+                res,
+                format!("Failed to retrieve UGC details for {ugc_id}"),
+            ));
         }
         Ok(resp.details)
     }
@@ -703,9 +808,14 @@ impl SteamClient {
     }
 }
 
-async fn event_pump(client: std::sync::Weak<SteamClient>, mut events: mpsc::UnboundedReceiver<Packet>) {
+async fn event_pump(
+    client: std::sync::Weak<SteamClient>,
+    mut events: mpsc::UnboundedReceiver<Packet>,
+) {
     while let Some(packet) = events.recv().await {
-        let Some(client) = client.upgrade() else { return };
+        let Some(client) = client.upgrade() else {
+            return;
+        };
         match packet.emsg {
             emsg::CLIENT_LICENSE_LIST => match packet.decode_body::<CMsgClientLicenseList>() {
                 Ok(list) => {
@@ -724,7 +834,10 @@ async fn event_pump(client: std::sync::Weak<SteamClient>, mut events: mpsc::Unbo
                         .collect();
                     let first = client.licenses.lock().is_none();
                     if first {
-                        ui::status_println(format_args!("Got {} licenses for account!", licenses.len()));
+                        ui::status_println(format_args!(
+                            "Got {} licenses for account!",
+                            licenses.len()
+                        ));
                     }
                     *client.licenses.lock() = Some(licenses);
                     client.licenses_notify.notify_waiters();
@@ -748,10 +861,12 @@ async fn event_pump(client: std::sync::Weak<SteamClient>, mut events: mpsc::Unbo
 
 async fn prompt_password(user: &str) -> Result<String> {
     let user = user.to_string();
-    tokio::task::spawn_blocking(move || loop {
-        let p = ui::read_password(&format!("Enter account password for \"{user}\": "))?;
-        if !p.is_empty() {
-            return Ok(p);
+    tokio::task::spawn_blocking(move || {
+        loop {
+            let p = ui::read_password(&format!("Enter account password for \"{user}\": "))?;
+            if !p.is_empty() {
+                return Ok(p);
+            }
         }
     })
     .await
@@ -759,7 +874,10 @@ async fn prompt_password(user: &str) -> Result<String> {
 }
 
 /// Try CM servers starting at `start` (wrapping), a few at a time, returning the first that connects.
-async fn connect_any(servers: &[String], start: usize) -> Result<(Arc<CmConnection>, mpsc::UnboundedReceiver<Packet>, usize)> {
+async fn connect_any(
+    servers: &[String],
+    start: usize,
+) -> Result<(Arc<CmConnection>, mpsc::UnboundedReceiver<Packet>, usize)> {
     if servers.is_empty() {
         return Err(Error::other("no CM servers available"));
     }
@@ -790,7 +908,9 @@ async fn connect_any(servers: &[String], start: usize) -> Result<(Arc<CmConnecti
 
 fn machine_id() -> Vec<u8> {
     use sha1::{Digest, Sha1};
-    let host = hostname::get().map(|h| h.to_string_lossy().into_owned()).unwrap_or_default();
+    let host = hostname::get()
+        .map(|h| h.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let mut out = Vec::new();
     out.push(0);
     out.extend_from_slice(b"MessageObject\0");
@@ -824,7 +944,10 @@ async fn logon(
     };
     let steamid = match creds {
         Credentials::Anonymous => STEAMID_ANON,
-        Credentials::User { account, refresh_token } => {
+        Credentials::User {
+            account,
+            refresh_token,
+        } => {
             body.account_name = Some(account.clone());
             body.access_token = Some(refresh_token.clone());
             body.should_remember_password = Some(false);
@@ -834,7 +957,9 @@ async fn logon(
             body.deprecated_obfustucated_private_ip = Some(login_id);
             body.client_package_version = Some(1771);
             body.supports_rate_limit_response = Some(true);
-            body.machine_name = hostname::get().ok().map(|h| h.to_string_lossy().into_owned());
+            body.machine_name = hostname::get()
+                .ok()
+                .map(|h| h.to_string_lossy().into_owned());
             STEAMID_INDIVIDUAL_DESKTOP
         }
     };
@@ -857,7 +982,10 @@ async fn logon(
             return Ok((packet, resp));
         }
         if packet.emsg == emsg::CLIENT_LOGGED_OFF {
-            let r = packet.decode_body::<CMsgClientLoggedOff>().map(|m| m.eresult()).unwrap_or(2);
+            let r = packet
+                .decode_body::<CMsgClientLoggedOff>()
+                .map(|m| m.eresult())
+                .unwrap_or(2);
             return Err(Error::steam(EResult(r), "Logged off during logon"));
         }
     }
@@ -884,10 +1012,25 @@ async fn parse_app_buffer(
     if host.is_empty() || sha.is_empty() {
         return None;
     }
-    let url = format!("http://{host}/appinfo/{}/sha/{}.txt.gz", app.appid(), hex::encode(sha));
-    let data = http.get(&url).send().await.ok()?.error_for_status().ok()?.bytes().await.ok()?;
+    let url = format!(
+        "http://{host}/appinfo/{}/sha/{}.txt.gz",
+        app.appid(),
+        hex::encode(sha)
+    );
+    let data = http
+        .get(&url)
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .bytes()
+        .await
+        .ok()?;
     let mut raw = Vec::new();
-    flate2::read::GzDecoder::new(&data[..]).read_to_end(&mut raw).ok()?;
+    flate2::read::GzDecoder::new(&data[..])
+        .read_to_end(&mut raw)
+        .ok()?;
     KeyValue::parse_text(&raw).ok()
 }
 
@@ -897,7 +1040,10 @@ mod tests {
 
     #[test]
     fn token_rejection_retains_access_denied_and_removes_invalid_tokens() {
-        assert_eq!(classify_token_rejection(EResult::ACCESS_DENIED), Some(TokenRejection::Retain));
+        assert_eq!(
+            classify_token_rejection(EResult::ACCESS_DENIED),
+            Some(TokenRejection::Retain)
+        );
         for code in [
             EResult::INVALID_PASSWORD,
             EResult::INVALID_SIGNATURE,

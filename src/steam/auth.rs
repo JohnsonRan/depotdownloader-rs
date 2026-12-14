@@ -66,10 +66,15 @@ async fn call<Req: prost::Message, Resp: prost::Message + Default>(
 
 fn encrypt_password(modulus_hex: &str, exponent_hex: &str, password: &str) -> Result<String> {
     use rsa::{BoxedUint, PublicKey};
-    let n = hex::decode(modulus_hex).map_err(|e| Error::Protocol(format!("bad RSA modulus: {e}")))?;
-    let e = hex::decode(exponent_hex).map_err(|e| Error::Protocol(format!("bad RSA exponent: {e}")))?;
-    let key = PublicKey::new(BoxedUint::from_be_slice_vartime(&n), BoxedUint::from_be_slice_vartime(&e))
-        .map_err(|e| Error::Protocol(format!("bad RSA key: {e}")))?;
+    let n =
+        hex::decode(modulus_hex).map_err(|e| Error::Protocol(format!("bad RSA modulus: {e}")))?;
+    let e =
+        hex::decode(exponent_hex).map_err(|e| Error::Protocol(format!("bad RSA exponent: {e}")))?;
+    let key = PublicKey::new(
+        BoxedUint::from_be_slice_vartime(&n),
+        BoxedUint::from_be_slice_vartime(&e),
+    )
+    .map_err(|e| Error::Protocol(format!("bad RSA key: {e}")))?;
     let enc = key
         .pkcs1v15_encrypt(password.as_bytes())
         .map_err(|e| Error::Protocol(format!("RSA encryption failed: {e}")))?;
@@ -109,14 +114,22 @@ pub async fn login_with_credentials(
         account_name: Some(username.to_string()),
         encrypted_password: Some(encrypted),
         encryption_timestamp: Some(key.timestamp()),
-        persistence: Some(if opts.persistent { PERSISTENCE_PERSISTENT } else { PERSISTENCE_EPHEMERAL }),
+        persistence: Some(if opts.persistent {
+            PERSISTENCE_PERSISTENT
+        } else {
+            PERSISTENCE_EPHEMERAL
+        }),
         website_id: Some("Client".to_string()),
         guard_data,
         device_details: Some(device_details()),
         ..Default::default()
     };
-    let (res, resp): (_, CAuthenticationBeginAuthSessionViaCredentialsResponse) =
-        call(conn, "Authentication.BeginAuthSessionViaCredentials#1", &req).await?;
+    let (res, resp): (_, CAuthenticationBeginAuthSessionViaCredentialsResponse) = call(
+        conn,
+        "Authentication.BeginAuthSessionViaCredentials#1",
+        &req,
+    )
+    .await?;
     if !res.is_ok() {
         return Err(Error::steam(res, "Authentication failed"));
     }
@@ -164,7 +177,9 @@ fn interval(secs: f32) -> Duration {
     }
 }
 
-fn sort_confirmations(mut c: Vec<CAuthenticationAllowedConfirmation>) -> Vec<CAuthenticationAllowedConfirmation> {
+fn sort_confirmations(
+    mut c: Vec<CAuthenticationAllowedConfirmation>,
+) -> Vec<CAuthenticationAllowedConfirmation> {
     let rank = |t: i32| match t {
         GUARD_NONE => 0,
         GUARD_DEVICE_CONFIRMATION => 1,
@@ -226,7 +241,10 @@ async fn wait_for_result(
                 if code.is_empty() {
                     return Err(Error::other("No code was provided"));
                 }
-                let (res, _): (_, CAuthenticationUpdateAuthSessionWithSteamGuardCodeResponse) = call(
+                let (res, _): (
+                    _,
+                    CAuthenticationUpdateAuthSessionWithSteamGuardCodeResponse,
+                ) = call(
                     conn,
                     "Authentication.UpdateAuthSessionWithSteamGuardCode#1",
                     &CAuthenticationUpdateAuthSessionWithSteamGuardCodeRequest {
@@ -252,7 +270,9 @@ async fn wait_for_result(
             tracing::debug!("QR session reports confirmation type {other}; polling");
         }
         other => {
-            return Err(Error::other(format!("Unsupported confirmation type {other}")));
+            return Err(Error::other(format!(
+                "Unsupported confirmation type {other}"
+            )));
         }
     }
 
@@ -304,7 +324,9 @@ mod tests {
         modulus[0] = 0x9f;
         modulus[127] = 0x01;
         let enc = encrypt_password(&hex::encode(modulus), "010001", "secret-pass").unwrap();
-        let raw = base64::engine::general_purpose::STANDARD.decode(enc).unwrap();
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(enc)
+            .unwrap();
         assert_eq!(raw.len(), 128);
     }
 }

@@ -94,7 +94,11 @@ pub fn available_disk_space(dir: &Path) -> Option<u64> {
 }
 
 #[cfg(unix)]
-pub(crate) fn read_exact_at(f: &File, mut offset: u64, mut buf: &mut [u8]) -> std::io::Result<bool> {
+pub(crate) fn read_exact_at(
+    f: &File,
+    mut offset: u64,
+    mut buf: &mut [u8],
+) -> std::io::Result<bool> {
     use std::os::unix::fs::FileExt;
     while !buf.is_empty() {
         let n = f.read_at(buf, offset)?;
@@ -108,7 +112,11 @@ pub(crate) fn read_exact_at(f: &File, mut offset: u64, mut buf: &mut [u8]) -> st
 }
 
 #[cfg(windows)]
-pub(crate) fn read_exact_at(f: &File, mut offset: u64, mut buf: &mut [u8]) -> std::io::Result<bool> {
+pub(crate) fn read_exact_at(
+    f: &File,
+    mut offset: u64,
+    mut buf: &mut [u8],
+) -> std::io::Result<bool> {
     use std::os::windows::fs::FileExt;
     while !buf.is_empty() {
         let n = f.seek_read(buf, offset)?;
@@ -228,7 +236,10 @@ mod imp {
             )
         };
         if ok != 0 {
-            let end = fs_name.iter().position(|&c| c == 0).unwrap_or(fs_name.len());
+            let end = fs_name
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(fs_name.len());
             let name = String::from_utf16_lossy(&fs_name[..end]);
             info.fs_kind = match name.as_str() {
                 "ReFS" => FsKind::ReFs,
@@ -242,7 +253,11 @@ mod imp {
         let wide_dir = to_wide(dir);
         let mut root_buf = [0u16; 512];
         let ok_root = unsafe {
-            GetVolumePathNameW(wide_dir.as_ptr(), root_buf.as_mut_ptr(), root_buf.len() as u32)
+            GetVolumePathNameW(
+                wide_dir.as_ptr(),
+                root_buf.as_mut_ptr(),
+                root_buf.len() as u32,
+            )
         };
         if ok_root != 0 {
             let mut sectors_per_cluster = 0u32;
@@ -351,7 +366,13 @@ mod imp {
         ok != 0
     }
 
-    fn duplicate_extents_chunk(src: &File, src_off: u64, dst: &File, dst_off: u64, len: u64) -> bool {
+    fn duplicate_extents_chunk(
+        src: &File,
+        src_off: u64,
+        dst: &File,
+        dst_off: u64,
+        len: u64,
+    ) -> bool {
         let data = DUPLICATE_EXTENTS_DATA {
             FileHandle: src.as_raw_handle() as HANDLE,
             SourceFileOffset: src_off as i64,
@@ -393,7 +414,11 @@ mod imp {
         {
             let mask = cluster - 1;
             let rem = src_off & mask;
-            let head = if rem == 0 { 0 } else { (cluster - rem).min(len) };
+            let head = if rem == 0 {
+                0
+            } else {
+                (cluster - rem).min(len)
+            };
             let mut cloned_bytes = 0u64;
 
             if head > 0 {
@@ -414,7 +439,8 @@ mod imp {
                 if duplicate_extents_chunk(src, src_off + cur, dst, dst_off + cur, chunk) {
                     cloned_bytes += chunk;
                 } else {
-                    let res = copy_range_userspace(src, src_off + cur, dst, dst_off + cur, chunk, buf)?;
+                    let res =
+                        copy_range_userspace(src, src_off + cur, dst, dst_off + cur, chunk, buf)?;
                     if res.eof {
                         return Ok(CopyOutcome {
                             eof: true,
@@ -606,7 +632,9 @@ mod imp {
         _vol: VolumeInfo,
         buf: &mut Vec<u8>,
     ) -> std::io::Result<CopyOutcome> {
-        let (Ok(mut off_in), Ok(mut off_out)) = (CopyOff::try_from(src_off), CopyOff::try_from(dst_off)) else {
+        let (Ok(mut off_in), Ok(mut off_out)) =
+            (CopyOff::try_from(src_off), CopyOff::try_from(dst_off))
+        else {
             return copy_range_userspace(src, src_off, dst, dst_off, len, buf);
         };
 
@@ -615,13 +643,22 @@ mod imp {
         while remaining > 0 {
             let chunk = usize::try_from(remaining).unwrap_or(usize::MAX);
             let n = unsafe {
-                libc::copy_file_range(src.as_raw_fd(), &mut off_in, dst.as_raw_fd(), &mut off_out, chunk, 0)
+                libc::copy_file_range(
+                    src.as_raw_fd(),
+                    &mut off_in,
+                    dst.as_raw_fd(),
+                    &mut off_out,
+                    chunk,
+                    0,
+                )
             };
             if n < 0 {
                 let err = std::io::Error::last_os_error();
                 match err.raw_os_error() {
                     Some(libc::EINTR) => continue,
-                    Some(libc::ENOSYS | libc::EXDEV | libc::EOPNOTSUPP | libc::EINVAL | libc::EPERM) => {
+                    Some(
+                        libc::ENOSYS | libc::EXDEV | libc::EOPNOTSUPP | libc::EINVAL | libc::EPERM,
+                    ) => {
                         let res = copy_range_userspace(
                             src,
                             off_in as u64,
@@ -730,8 +767,8 @@ mod imp {
 use imp::{
     available_disk_space_impl, clone_or_copy_range as clone_or_copy_range_impl,
     create_preallocated as create_preallocated_impl, create_single_shot as create_single_shot_impl,
-    open_for_sequential_read as open_for_sequential_read_impl, open_for_write as open_for_write_impl,
-    probe_impl, set_sparse as set_sparse_impl,
+    open_for_sequential_read as open_for_sequential_read_impl,
+    open_for_write as open_for_write_impl, probe_impl, set_sparse as set_sparse_impl,
 };
 
 pub fn open_for_sequential_read(path: &Path) -> std::io::Result<File> {

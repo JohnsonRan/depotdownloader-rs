@@ -138,12 +138,21 @@ impl OpenHandleCache {
         self.tick += 1;
         if !self.entries.contains_key(&slot.id) {
             if self.entries.len() >= self.max_open
-                && let Some(&evict_id) = self.entries.iter().min_by_key(|(_, (t, _))| *t).map(|(k, _)| k)
+                && let Some(&evict_id) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, (t, _))| *t)
+                    .map(|(k, _)| k)
             {
                 self.entries.remove(&evict_id);
             }
             let f = if slot.defer_create && self.created.insert(slot.id) {
-                fs_opt::create_preallocated(&slot.path, slot.file_size, slot.sequential_new, slot.vol_info)
+                fs_opt::create_preallocated(
+                    &slot.path,
+                    slot.file_size,
+                    slot.sequential_new,
+                    slot.vol_info,
+                )
             } else {
                 fs_opt::open_for_write(&slot.path, slot.sequential_new)
             }
@@ -223,7 +232,8 @@ impl ShardWriter {
         if item.slot.lazy_create {
             let mut f = fs_opt::create_single_shot(&item.slot.path)
                 .map_err(|e| io_write_err(&item.slot.path, e))?;
-            f.write_all(&item.data).map_err(|e| io_write_err(&item.slot.path, e))?;
+            f.write_all(&item.data)
+                .map_err(|e| io_write_err(&item.slot.path, e))?;
             drop(f);
             if item.slot.set_executable {
                 let _ = set_executable(&item.slot.path, true);
@@ -232,13 +242,19 @@ impl ShardWriter {
             self.write_sequential(&item.slot, item.offset, &item.data)?;
         } else {
             let f = self.handles.get_or_open(&item.slot)?;
-            write_all_at(f, &item.data, item.offset).map_err(|e| io_write_err(&item.slot.path, e))?;
+            write_all_at(f, &item.data, item.offset)
+                .map_err(|e| io_write_err(&item.slot.path, e))?;
         }
         self.stats.write_ns += t0.elapsed().as_nanos() as u64;
         Ok(())
     }
 
-    fn write_sequential(&mut self, slot: &Arc<FileSlot>, offset: u64, data: &Arc<PooledBuf>) -> Result<()> {
+    fn write_sequential(
+        &mut self,
+        slot: &Arc<FileSlot>,
+        offset: u64,
+        data: &Arc<PooledBuf>,
+    ) -> Result<()> {
         let state = self
             .reorder
             .entry(slot.id)
@@ -272,18 +288,27 @@ impl ShardWriter {
         Ok(())
     }
 
-    fn write_coalescing_or_direct(&mut self, state: &mut FileReorderState, off: u64, data: &[u8]) -> Result<()> {
+    fn write_coalescing_or_direct(
+        &mut self,
+        state: &mut FileReorderState,
+        off: u64,
+        data: &[u8],
+    ) -> Result<()> {
         let thresh = coalesce_threshold(&state.slot);
         let next_off = off + data.len() as u64;
         if data.len() < thresh
-            && state.pending.get(&next_off).is_some_and(|n| n.len() < thresh)
+            && state
+                .pending
+                .get(&next_off)
+                .is_some_and(|n| n.len() < thresh)
         {
             self.coalesce_buf.clear();
             self.coalesce_buf.extend_from_slice(data);
             state.written_up_to = next_off;
             self.drain_into_coalesce(state, thresh);
             let f = self.handles.get_or_open(&state.slot)?;
-            write_all_at(f, &self.coalesce_buf, off).map_err(|e| io_write_err(&state.slot.path, e))?;
+            write_all_at(f, &self.coalesce_buf, off)
+                .map_err(|e| io_write_err(&state.slot.path, e))?;
         } else {
             let f = self.handles.get_or_open(&state.slot)?;
             write_all_at(f, data, off).map_err(|e| io_write_err(&state.slot.path, e))?;
@@ -436,7 +461,12 @@ impl Ctx {
 }
 
 /// Download every chunk in `depots`, deduplicating identical chunks within a depot.
-pub async fn run(pool: Arc<CdnPool>, depots: Vec<DepotTask>, cfg: EngineConfig, cancel: Arc<AtomicBool>) -> Result<Vec<DepotStats>> {
+pub async fn run(
+    pool: Arc<CdnPool>,
+    depots: Vec<DepotTask>,
+    cfg: EngineConfig,
+    cancel: Arc<AtomicBool>,
+) -> Result<Vec<DepotStats>> {
     let cpu = rayon::ThreadPoolBuilder::new()
         .num_threads(cfg.cpu_threads.max(1))
         .thread_name(|i| format!("chunk-worker-{i}"))
@@ -545,7 +575,9 @@ pub(crate) async fn run_with_pool(
         cpu,
         out_pool,
         depots: depot_refs,
-        stats: (0..n_depots).map(|_| (AtomicU64::new(0), AtomicU64::new(0))).collect(),
+        stats: (0..n_depots)
+            .map(|_| (AtomicU64::new(0), AtomicU64::new(0)))
+            .collect(),
         net_bytes: AtomicU64::new(0),
         written: AtomicU64::new(0),
         net_ns: AtomicU64::new(0),
@@ -696,7 +728,11 @@ async fn wait_cancelled(ctx: &Ctx) {
     }
 }
 
-async fn download_worker(ctx: Arc<Ctx>, writer_txs: Arc<Vec<SyncSender<WriteItem>>>, concurrency: usize) {
+async fn download_worker(
+    ctx: Arc<Ctx>,
+    writer_txs: Arc<Vec<SyncSender<WriteItem>>>,
+    concurrency: usize,
+) {
     loop {
         let job = loop {
             if ctx.is_cancelled() {
@@ -733,7 +769,8 @@ async fn download_worker(ctx: Arc<Ctx>, writer_txs: Arc<Vec<SyncSender<WriteItem
             r = dl => r,
             _ = wait_cancelled(&ctx) => return,
         };
-        ctx.net_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        ctx.net_ns
+            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
 
         let (data, endpoint) = match dl_res {
             Ok(v) => v,
@@ -791,9 +828,12 @@ fn unpack_and_dispatch(
 
     match res {
         Ok(timings) => {
-            ctx.decrypt_ns.fetch_add(timings.decrypt_ns, Ordering::Relaxed);
-            ctx.decompress_ns.fetch_add(timings.decompress_ns, Ordering::Relaxed);
-            ctx.checksum_ns.fetch_add(timings.checksum_ns, Ordering::Relaxed);
+            ctx.decrypt_ns
+                .fetch_add(timings.decrypt_ns, Ordering::Relaxed);
+            ctx.decompress_ns
+                .fetch_add(timings.decompress_ns, Ordering::Relaxed);
+            ctx.checksum_ns
+                .fetch_add(timings.checksum_ns, Ordering::Relaxed);
 
             let shared_out = Arc::new(out);
             let targets_remaining = Arc::new(AtomicUsize::new(job.targets.len()));
@@ -817,7 +857,9 @@ fn unpack_and_dispatch(
         }
         Err(Error::Corrupt(msg)) => {
             let chunk_hex = job.chunk.id.to_hex();
-            tracing::warn!("chunk {chunk_hex} from endpoint #{endpoint} failed verification: {msg}");
+            tracing::warn!(
+                "chunk {chunk_hex} from endpoint #{endpoint} failed verification: {msg}"
+            );
             ctx.pool.report_corrupt(endpoint);
             if job.attempts + 1 < MAX_RETRIES && !ctx.is_cancelled() {
                 job.attempts += 1;
@@ -963,7 +1005,12 @@ mod tests {
 
         // Budget of 8 bytes forces eviction when > 8 bytes sit out-of-order before offset 0 arrives.
         let mut writer = ShardWriter::new(4, 8);
-        for (off, bytes) in [(4u64, b"BBBB".as_slice()), (8, b"CCCC"), (12, b"DDDD"), (16, b"EEEE")] {
+        for (off, bytes) in [
+            (4u64, b"BBBB".as_slice()),
+            (8, b"CCCC"),
+            (12, b"DDDD"),
+            (16, b"EEEE"),
+        ] {
             let item = WriteItem {
                 depot_index: 0,
                 compressed_bytes: 0,

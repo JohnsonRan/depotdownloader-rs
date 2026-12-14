@@ -71,7 +71,9 @@ pub struct CmConnection {
 impl CmConnection {
     /// Connect to `wss://{endpoint}/cmsocket/` and send ClientHello. Unsolicited messages
     /// (logon responses, license lists, ...) are delivered on the returned receiver.
-    pub async fn connect(endpoint: &str) -> Result<(Arc<CmConnection>, mpsc::UnboundedReceiver<Packet>)> {
+    pub async fn connect(
+        endpoint: &str,
+    ) -> Result<(Arc<CmConnection>, mpsc::UnboundedReceiver<Packet>)> {
         let url = format!("wss://{endpoint}/cmsocket/");
         let (ws, _) = tokio::time::timeout(
             Duration::from_secs(10),
@@ -128,7 +130,9 @@ impl CmConnection {
                     match msg {
                         Ok(WsMessage::Binary(data)) => {
                             if let Err(e) = dispatch(&shared, data) {
-                                tracing::debug!("dropping malformed CM message from {endpoint}: {e}");
+                                tracing::debug!(
+                                    "dropping malformed CM message from {endpoint}: {e}"
+                                );
                             }
                         }
                         Ok(WsMessage::Close(frame)) => {
@@ -217,7 +221,12 @@ impl CmConnection {
     }
 
     /// Send with an explicit header (used by logon, which sets the steamid itself).
-    pub fn send_with_header(&self, emsg: u32, header: CMsgProtoBufHeader, body: &impl Message) -> Result<()> {
+    pub fn send_with_header(
+        &self,
+        emsg: u32,
+        header: CMsgProtoBufHeader,
+        body: &impl Message,
+    ) -> Result<()> {
         self.send_raw(emsg, &header, body)
     }
 
@@ -236,7 +245,12 @@ impl CmConnection {
     }
 
     /// Start a job and return a guard yielding every response routed to it.
-    pub fn start_job(&self, emsg: u32, body: &impl Message, target_job_name: Option<&str>) -> Result<JobGuard> {
+    pub fn start_job(
+        &self,
+        emsg: u32,
+        body: &impl Message,
+        target_job_name: Option<&str>,
+    ) -> Result<JobGuard> {
         let (id, guard) = self.register_job();
         let mut header = self.base_header();
         header.jobid_source = Some(id);
@@ -299,7 +313,15 @@ impl CmConnection {
             loop {
                 ticker.tick().await;
                 let Some(conn) = conn.upgrade() else { break };
-                if conn.send(emsg::CLIENT_HEART_BEAT, &CMsgClientHeartBeat { send_reply: Some(false) }).is_err() {
+                if conn
+                    .send(
+                        emsg::CLIENT_HEART_BEAT,
+                        &CMsgClientHeartBeat {
+                            send_reply: Some(false),
+                        },
+                    )
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -325,9 +347,9 @@ impl JobGuard {
         match tokio::time::timeout(timeout, self.rx.recv()).await {
             Err(_) => Err(Error::Timeout(format!("job {} got no response", self.id))),
             Ok(None) => Err(Error::Disconnected),
-            Ok(Some(p)) if p.emsg == emsg::DEST_JOB_FAILED => {
-                Err(Error::Protocol("CM reported the job's destination failed".into()))
-            }
+            Ok(Some(p)) if p.emsg == emsg::DEST_JOB_FAILED => Err(Error::Protocol(
+                "CM reported the job's destination failed".into(),
+            )),
             Ok(Some(p)) => Ok(p),
         }
     }
@@ -362,10 +384,11 @@ fn dispatch(shared: &Shared, data: Bytes) -> Result<()> {
 
     let target = packet.header.jobid_target.unwrap_or(NO_JOB);
     if target != NO_JOB
-        && let Some(tx) = shared.jobs.lock().get(&target) {
-            let _ = tx.send(packet);
-            return Ok(());
-        }
+        && let Some(tx) = shared.jobs.lock().get(&target)
+    {
+        let _ = tx.send(packet);
+        return Ok(());
+    }
     if let Some(tx) = shared.events.lock().as_ref() {
         let _ = tx.send(packet);
     }
@@ -388,7 +411,11 @@ fn decode_packet(mut data: Bytes) -> Result<Packet> {
         }
         data.advance(8);
         let header = CMsgProtoBufHeader::decode(data.split_to(hlen))?;
-        Ok(Packet { emsg, header, body: data })
+        Ok(Packet {
+            emsg,
+            header,
+            body: data,
+        })
     } else {
         // Legacy (non-protobuf) messages: ExtendedClientMsgHdr is 36 bytes, MsgHdr is 20.
         let (target, source, hdr_len) = if data.len() >= 36 && data[4] == 36 {
@@ -398,7 +425,11 @@ fn decode_packet(mut data: Bytes) -> Result<Packet> {
                 36,
             )
         } else if data.len() >= 20 {
-            ((&data[4..12]).get_u64_le(), (&data[12..20]).get_u64_le(), 20)
+            (
+                (&data[4..12]).get_u64_le(),
+                (&data[12..20]).get_u64_le(),
+                20,
+            )
         } else {
             return Err(Error::Corrupt("legacy CM message too short".into()));
         };

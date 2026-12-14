@@ -12,14 +12,35 @@ fn check_updates_rejects_incompatible_flags_before_login() {
     let list_arg = list_path.to_string_lossy().into_owned();
 
     let cases: [(&[&str], &str); 8] = [
-        (&["-app", "1007", "-check-updates", "-manifest-only"], "-manifest-only"),
-        (&["-app", "1007", "-check-updates", "-validate"], "-validate"),
-        (&["-app", "1007", "-check-updates", "-filelist", &list_arg], "-filelist"),
-        (&["-app", "1007", "-check-updates", "-pubfile", "1"], "-pubfile"),
+        (
+            &["-app", "1007", "-check-updates", "-manifest-only"],
+            "-manifest-only",
+        ),
+        (
+            &["-app", "1007", "-check-updates", "-validate"],
+            "-validate",
+        ),
+        (
+            &["-app", "1007", "-check-updates", "-filelist", &list_arg],
+            "-filelist",
+        ),
+        (
+            &["-app", "1007", "-check-updates", "-pubfile", "1"],
+            "-pubfile",
+        ),
         (&["-app", "1007", "-check-updates", "-ugc", "1"], "-ugc"),
-        (&["-app", "1007", "-languages-only", "-depot", "1004"], "-languages-only"),
-        (&["-app", "1007", "-language", "-check-updates"], "-language requires a value"),
-        (&["-app", "1007", "-dir", "-check-updates"], "-dir requires a value"),
+        (
+            &["-app", "1007", "-languages-only", "-depot", "1004"],
+            "-languages-only",
+        ),
+        (
+            &["-app", "1007", "-language", "-check-updates"],
+            "-language requires a value",
+        ),
+        (
+            &["-app", "1007", "-dir", "-check-updates"],
+            "-dir requires a value",
+        ),
     ];
 
     for (args, needle) in cases {
@@ -30,10 +51,17 @@ fn check_updates_rejects_incompatible_flags_before_login() {
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert_eq!(output.status.code(), Some(1), "args={args:?} stdout={stdout}");
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "args={args:?} stdout={stdout}"
+        );
         assert!(stdout.contains("Error:"), "args={args:?} stdout={stdout}");
         assert!(stdout.contains(needle), "args={args:?} stdout={stdout}");
-        assert!(!stdout.contains("Connecting to Steam3"), "args={args:?} stdout={stdout}");
+        assert!(
+            !stdout.contains("Connecting to Steam3"),
+            "args={args:?} stdout={stdout}"
+        );
     }
 }
 
@@ -55,7 +83,11 @@ fn json_flag_errors_go_to_stderr_and_leave_stdout_empty() {
             .output()
             .unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code(), Some(1), "args={args:?} stderr={stderr}");
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "args={args:?} stderr={stderr}"
+        );
         assert!(
             output.stdout.is_empty(),
             "expected empty stdout for {args:?}, got: {}",

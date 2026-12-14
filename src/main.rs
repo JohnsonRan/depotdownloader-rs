@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use depotdownloader::cdn::PoolConfig;
 use depotdownloader::cli::{self, Args};
 use depotdownloader::download::engine::EngineConfig;
-use depotdownloader::download::{self, ContentDownloader, DEFAULT_BRANCH, DownloadConfig, FileFilter, INVALID_MANIFEST_ID};
+use depotdownloader::download::{
+    self, ContentDownloader, DEFAULT_BRANCH, DownloadConfig, FileFilter, INVALID_MANIFEST_ID,
+};
 use depotdownloader::error::Error;
 use depotdownloader::steam::client::{LoginOptions, SteamClient};
 use depotdownloader::store::AccountSettingsStore;
@@ -112,7 +114,9 @@ async fn run(raw: Vec<String>) -> u8 {
     if json_output && !check_updates {
         bail!("Error: -json currently requires -check-updates.");
     }
-    let cell_id = arg!(args.get::<i64>("-cellid")).filter(|&c| c > 0).unwrap_or(0) as u32;
+    let cell_id = arg!(args.get::<i64>("-cellid"))
+        .filter(|&c| c > 0)
+        .unwrap_or(0) as u32;
 
     // Never turn a failed filter into an unrestricted depot download.
     let file_filter = match args.get_str("-filelist") {
@@ -128,7 +132,10 @@ async fn run(raw: Vec<String>) -> u8 {
         None => None,
     };
 
-    let install_dir = args.get_str("-dir").filter(|d| !d.trim().is_empty()).map(PathBuf::from);
+    let install_dir = args
+        .get_str("-dir")
+        .filter(|d| !d.trim().is_empty())
+        .map(PathBuf::from);
     let verify_all = args.has("-verify-all") || args.has("-verify_all") || args.has("-validate");
 
     if check_updates && manifest_only {
@@ -148,10 +155,16 @@ async fn run(raw: Vec<String>) -> u8 {
     let per_server_arg: Option<usize> = arg!(args.get("-max-per-server"));
     let per_server: usize = per_server_arg.unwrap_or(6);
     let per_server_explicit = per_server_arg.is_some();
-    let threads: usize = arg!(args.get("-threads")).unwrap_or_else(|| num_cpus::get().clamp(1, MAX_DEFAULT_CPU_THREADS));
+    let threads: usize = arg!(args.get("-threads"))
+        .unwrap_or_else(|| num_cpus::get().clamp(1, MAX_DEFAULT_CPU_THREADS));
     let only_hosts: Vec<String> = args
         .get_str("-cdn")
-        .map(|s| s.split(',').map(|h| h.trim().to_string()).filter(|h| !h.is_empty()).collect())
+        .map(|s| {
+            s.split(',')
+                .map(|h| h.trim().to_string())
+                .filter(|h| !h.is_empty())
+                .collect()
+        })
         .unwrap_or_default();
     let hedge = !args.has("-no-hedge");
     let prefer_ipv6 = args.has("-prefer-ipv6");
@@ -210,7 +223,9 @@ async fn run(raw: Vec<String>) -> u8 {
             .get_str("-branch")
             .or_else(|| args.get_str("-beta"))
             .unwrap_or_else(|| DEFAULT_BRANCH.to_string());
-        beta_password = args.get_str("-branchpassword").or_else(|| args.get_str("-betapassword"));
+        beta_password = args
+            .get_str("-branchpassword")
+            .or_else(|| args.get_str("-betapassword"));
         if beta_password.as_deref().is_some_and(|p| !p.is_empty()) && branch.is_empty() {
             bail!("Error: Cannot specify -branchpassword when -branch is not specified.");
         }
@@ -246,9 +261,19 @@ async fn run(raw: Vec<String>) -> u8 {
             }
             depots.into_iter().zip(manifests).collect()
         } else {
-            depots.into_iter().map(|d| (d, INVALID_MANIFEST_ID)).collect()
+            depots
+                .into_iter()
+                .map(|d| (d, INVALID_MANIFEST_ID))
+                .collect()
         };
-        Mode::App { ids, branch, os, arch, language, lv }
+        Mode::App {
+            ids,
+            branch,
+            os,
+            arch,
+            language,
+            lv,
+        }
     };
 
     args.print_unconsumed();
@@ -282,10 +307,14 @@ async fn run(raw: Vec<String>) -> u8 {
     }
     if let Some(p) = password.as_deref().filter(|p| !p.is_empty()) {
         if p.len() > 64 {
-            eprintln!("Warning: Password is longer than 64 characters, which is not supported by Steam.");
+            eprintln!(
+                "Warning: Password is longer than 64 characters, which is not supported by Steam."
+            );
         }
         if !p.is_ascii() {
-            eprintln!("Warning: Password contains non-ASCII characters, which is not supported by Steam.");
+            eprintln!(
+                "Warning: Password contains non-ASCII characters, which is not supported by Steam."
+            );
         }
     }
 
@@ -383,9 +412,24 @@ async fn run(raw: Vec<String>) -> u8 {
             steam.disconnect().await;
             exit_status(result, "Download cancelled.")
         }
-        Mode::App { ids, branch, os, arch, language, lv } if check_updates => {
+        Mode::App {
+            ids,
+            branch,
+            os,
+            arch,
+            language,
+            lv,
+        } if check_updates => {
             let result = downloader
-                .check_updates(app_id, ids, &branch, os.as_deref(), arch.as_deref(), language.as_deref(), lv)
+                .check_updates(
+                    app_id,
+                    ids,
+                    &branch,
+                    os.as_deref(),
+                    arch.as_deref(),
+                    language.as_deref(),
+                    lv,
+                )
                 .await;
             steam.disconnect().await;
             match result {
@@ -399,15 +443,35 @@ async fn run(raw: Vec<String>) -> u8 {
                         println!();
                         print!("{}", report.format_summary());
                     }
-                    if report.has_updates() { EXIT_UPDATES_AVAILABLE } else { 0 }
+                    if report.has_updates() {
+                        EXIT_UPDATES_AVAILABLE
+                    } else {
+                        0
+                    }
                 }
                 Err(Error::Cancelled) => bail!("Check cancelled."),
                 Err(e) => bail!("{e}"),
             }
         }
-        Mode::App { ids, branch, os, arch, language, lv } => {
+        Mode::App {
+            ids,
+            branch,
+            os,
+            arch,
+            language,
+            lv,
+        } => {
             let result = downloader
-                .download_app(app_id, ids, &branch, os.as_deref(), arch.as_deref(), language.as_deref(), lv, false)
+                .download_app(
+                    app_id,
+                    ids,
+                    &branch,
+                    os.as_deref(),
+                    arch.as_deref(),
+                    language.as_deref(),
+                    lv,
+                    false,
+                )
                 .await;
             steam.disconnect().await;
             exit_status(result, "Download cancelled.")
@@ -431,7 +495,11 @@ fn exit_status(result: depotdownloader::error::Result<()>, cancelled_msg: &str) 
 
 fn init_logging(debug: bool) {
     use tracing_subscriber::EnvFilter;
-    let default = if debug { "depotdownloader=debug,warn" } else { "warn" };
+    let default = if debug {
+        "depotdownloader=debug,warn"
+    } else {
+        "warn"
+    };
     let filter = EnvFilter::try_from_env("RUST_LOG").unwrap_or_else(|_| EnvFilter::new(default));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)

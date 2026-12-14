@@ -60,7 +60,9 @@ impl DepotConfigStore {
     }
 
     pub fn set_installed_manifest(&mut self, depot_id: u32, manifest_id: u64) {
-        self.data.installed_manifest_ids.insert(depot_id, manifest_id);
+        self.data
+            .installed_manifest_ids
+            .insert(depot_id, manifest_id);
     }
 
     pub fn save(&self) -> Result<()> {
@@ -146,7 +148,11 @@ impl AccountSettingsStore {
     }
 
     pub fn server_penalty(&self, host: &str) -> i32 {
-        self.data.content_server_penalty.get(host).copied().unwrap_or(0)
+        self.data
+            .content_server_penalty
+            .get(host)
+            .copied()
+            .unwrap_or(0)
     }
 }
 

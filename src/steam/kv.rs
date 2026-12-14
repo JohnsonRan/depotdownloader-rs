@@ -77,7 +77,10 @@ impl KeyValue {
             .ok_or_else(|| Error::Corrupt("empty KeyValues document".into()))?;
         let mut root = KeyValue::new(name.text);
         match p.token()? {
-            Some(Token { text, quoted: false }) if text == "{" => p.parse_children(&mut root)?,
+            Some(Token {
+                text,
+                quoted: false,
+            }) if text == "{" => p.parse_children(&mut root)?,
             Some(t) => root.value = Some(t.text),
             None => {}
         }
@@ -103,9 +106,7 @@ impl fmt::Debug for KeyValue {
         if self.children.is_empty() {
             write!(f, "{:?}={:?}", self.name, self.value)
         } else {
-            f.debug_map()
-                .entry(&self.name, &self.children)
-                .finish()
+            f.debug_map().entry(&self.name, &self.children).finish()
         }
     }
 }
@@ -220,10 +221,16 @@ impl TextParser<'_> {
             }
             let mut node = KeyValue::new(key.text);
             match self.token()? {
-                Some(Token { text, quoted: false }) if text == "{" => {
+                Some(Token {
+                    text,
+                    quoted: false,
+                }) if text == "{" => {
                     self.parse_children(&mut node)?;
                 }
-                Some(Token { text, quoted: false }) if text == "}" => {
+                Some(Token {
+                    text,
+                    quoted: false,
+                }) if text == "}" => {
                     parent.children.push(node);
                     return Ok(());
                 }
@@ -268,7 +275,9 @@ impl BinReader<'_> {
             self.pos += 1;
         }
         if self.pos >= self.b.len() {
-            return Err(Error::Corrupt("unterminated string in binary KeyValues".into()));
+            return Err(Error::Corrupt(
+                "unterminated string in binary KeyValues".into(),
+            ));
         }
         let s = String::from_utf8_lossy(&self.b[start..self.pos]).into_owned();
         self.pos += 1;
@@ -292,9 +301,18 @@ impl BinReader<'_> {
             match ty {
                 0 => self.read_children(&mut node, depth + 1)?,
                 1 => node.value = Some(self.cstr()?),
-                2 => node.value = Some(i32::from_le_bytes(self.bytes(4)?.try_into().unwrap()).to_string()),
-                3 => node.value = Some(f32::from_le_bytes(self.bytes(4)?.try_into().unwrap()).to_string()),
-                4 | 6 => node.value = Some(u32::from_le_bytes(self.bytes(4)?.try_into().unwrap()).to_string()),
+                2 => {
+                    node.value =
+                        Some(i32::from_le_bytes(self.bytes(4)?.try_into().unwrap()).to_string())
+                }
+                3 => {
+                    node.value =
+                        Some(f32::from_le_bytes(self.bytes(4)?.try_into().unwrap()).to_string())
+                }
+                4 | 6 => {
+                    node.value =
+                        Some(u32::from_le_bytes(self.bytes(4)?.try_into().unwrap()).to_string())
+                }
                 5 => {
                     // Wide string: UTF-16LE NUL terminated.
                     let mut units = Vec::new();
@@ -307,8 +325,14 @@ impl BinReader<'_> {
                     }
                     node.value = Some(String::from_utf16_lossy(&units));
                 }
-                7 => node.value = Some(u64::from_le_bytes(self.bytes(8)?.try_into().unwrap()).to_string()),
-                10 => node.value = Some(i64::from_le_bytes(self.bytes(8)?.try_into().unwrap()).to_string()),
+                7 => {
+                    node.value =
+                        Some(u64::from_le_bytes(self.bytes(8)?.try_into().unwrap()).to_string())
+                }
+                10 => {
+                    node.value =
+                        Some(i64::from_le_bytes(self.bytes(8)?.try_into().unwrap()).to_string())
+                }
                 other => {
                     return Err(Error::Corrupt(format!(
                         "unknown binary KeyValues type {other}"
@@ -343,11 +367,25 @@ mod tests {
 "#;
         let kv = KeyValue::parse_text(doc).unwrap();
         assert_eq!(kv.name, "appinfo");
-        assert_eq!(kv.get("COMMON").get("name").as_str(), Some("Counter-Strike 2"));
+        assert_eq!(
+            kv.get("COMMON").get("name").as_str(),
+            Some("Counter-Strike 2")
+        );
         assert!(kv.get("common").get("freetodownload").as_bool());
         let depots = kv.get("depots");
-        assert_eq!(depots.get("731").get("manifests").get("public").get("gid").as_u64(), Some(123));
-        assert_eq!(depots.get("branches").get("public").get("buildid").as_u32(), Some(99));
+        assert_eq!(
+            depots
+                .get("731")
+                .get("manifests")
+                .get("public")
+                .get("gid")
+                .as_u64(),
+            Some(123)
+        );
+        assert_eq!(
+            depots.get("branches").get("public").get("buildid").as_u32(),
+            Some(99)
+        );
         assert_eq!(depots.get("unquoted").as_str(), Some("value"));
         assert_eq!(depots.get("esc").as_str(), Some("a\"b\\c"));
         assert!(!depots.get("missing").is_valid());
