@@ -13,14 +13,30 @@ use depotdownloader::steam::client::{LoginOptions, SteamClient};
 use depotdownloader::store::AccountSettingsStore;
 use depotdownloader::ui;
 
+// On Windows, the process heap releases large chunk buffers without retaining
+// mimalloc arenas for each worker.
+#[cfg(not(windows))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const DEFAULT_LOGIN_ID: u32 = 0x534B32; // "SK2", as DepotDownloader uses
+const MAX_IO_WORKERS: usize = 4;
+const MAX_DEFAULT_CPU_THREADS: usize = 8;
 
 fn main() -> ExitCode {
     let raw: Vec<String> = std::env::args().skip(1).collect();
+    let io_workers = std::env::var("TOKIO_WORKER_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map_or(2, std::num::NonZeroUsize::get)
+                .clamp(2, MAX_IO_WORKERS)
+        });
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(io_workers)
+        .max_blocking_threads(16)
         .enable_all()
         .build()
         .expect("failed to start async runtime");
@@ -112,7 +128,7 @@ async fn run(raw: Vec<String>) -> u8 {
     let login_id: Option<u32> = arg!(args.get("-loginid"));
     let max_servers: usize = arg!(args.get("-max-servers")).unwrap_or(8);
     let per_server: usize = arg!(args.get("-max-per-server")).unwrap_or(6);
-    let threads: usize = arg!(args.get("-threads")).unwrap_or_else(num_cpus::get);
+    let threads: usize = arg!(args.get("-threads")).unwrap_or_else(|| num_cpus::get().clamp(1, MAX_DEFAULT_CPU_THREADS));
     let only_hosts: Vec<String> = args
         .get_str("-cdn")
         .map(|s| s.split(',').map(|h| h.trim().to_string()).filter(|h| !h.is_empty()).collect())
@@ -231,8 +247,13 @@ async fn run(raw: Vec<String>) -> u8 {
         }
     }
 
+    let tls_cfg = match depotdownloader::cdn::shared_tls_config(false) {
+        Ok(c) => c,
+        Err(e) => bail!("Error: failed to initialize TLS config: {e}"),
+    };
     let http = match reqwest::Client::builder()
         .user_agent(depotdownloader::cdn::user_agent())
+        .tls_backend_preconfigured(tls_cfg)
         .connect_timeout(std::time::Duration::from_secs(10))
         .build()
     {

@@ -10,13 +10,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use bytes::{Bytes, BytesMut};
+use futures::StreamExt;
 use futures::future::{Either, select};
 use parking_lot::Mutex;
+use rustls_platform_verifier::BuilderVerifierExt;
 use tokio::sync::{Notify, OnceCell, Semaphore};
 
 use crate::error::{Error, Result};
@@ -62,7 +63,9 @@ pub struct Endpoint {
     pub vhost: String,
     pub addr: Option<SocketAddr>,
     pub https: bool,
-    client: reqwest::Client,
+    per_server: usize,
+    lancache: bool,
+    client: OnceLock<std::result::Result<reqwest::Client, String>>,
     inflight: AtomicUsize,
     pub bytes: AtomicU64,
     pub requests: AtomicU64,
@@ -75,6 +78,16 @@ impl Endpoint {
             Some(a) => format!("{} ({})", self.vhost, a.ip()),
             None => self.vhost.clone(),
         }
+    }
+
+    fn client(&self) -> Result<&reqwest::Client> {
+        self.client
+            .get_or_init(|| {
+                build_client(&self.vhost, self.addr, self.per_server, self.lancache)
+                    .map_err(|e| e.to_string())
+            })
+            .as_ref()
+            .map_err(|e| Error::other(e.clone()))
     }
 }
 
@@ -120,7 +133,7 @@ pub struct DepotRef {
 }
 
 enum Outcome {
-    Ok(Bytes),
+    Ok(Vec<u8>),
     /// Retry elsewhere; the endpoint is not at fault.
     NotFound,
     Forbidden(u16),
@@ -131,11 +144,44 @@ pub fn user_agent() -> String {
     format!("DepotDownloader-rs/{}", env!("CARGO_PKG_VERSION"))
 }
 
+static BASE_TLS: OnceLock<std::result::Result<rustls::ClientConfig, String>> = OnceLock::new();
+
+fn base_tls_config() -> std::result::Result<&'static rustls::ClientConfig, String> {
+    BASE_TLS
+        .get_or_init(|| {
+            let provider = rustls::crypto::CryptoProvider::get_default()
+                .cloned()
+                .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+            let builder = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|e| format!("TLS protocol configuration failed: {e}"))?
+                .with_platform_verifier()
+                .map_err(|e| format!("TLS verifier initialization failed: {e}"))?;
+            Ok(builder.with_no_client_auth())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+/// Return a `rustls::ClientConfig` sharing the process-wide OS certificate verifier.
+pub fn shared_tls_config(http1_only: bool) -> Result<rustls::ClientConfig> {
+    let mut cfg = base_tls_config().map_err(Error::other)?.clone();
+    cfg.resumption = rustls::client::Resumption::in_memory_sessions(32);
+    cfg.alpn_protocols = if http1_only {
+        vec![b"http/1.1".to_vec()]
+    } else {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    };
+    Ok(cfg)
+}
+
 fn build_client(host: &str, addr: Option<SocketAddr>, per_server: usize, lancache: bool) -> Result<reqwest::Client> {
     let mut b = reqwest::Client::builder()
         .user_agent(if lancache { "Valve/Steam HTTP Client 1.0".to_string() } else { user_agent() })
+        .tls_backend_preconfigured(shared_tls_config(true)?)
         .http1_only()
         .tcp_nodelay(true)
+        .tcp_keepalive(Duration::from_secs(60))
         .connect_timeout(Duration::from_secs(10))
         .pool_idle_timeout(Duration::from_secs(90))
         .pool_max_idle_per_host(per_server.max(1));
@@ -215,7 +261,7 @@ impl CdnPool {
             return Err(Error::other("Failed to retrieve any download servers."));
         }
 
-        // Expand every server into one endpoint per IP, resolving all hosts concurrently.
+        // Expand every server into one endpoint per IP, bounding DNS lookup concurrency.
         let lookups = eligible.iter().map(|s| {
             let port = if lancache_ip.is_some() { 80 } else if s.https { 443 } else { 80 };
             let host = s.vhost.clone();
@@ -227,7 +273,7 @@ impl CdnPool {
                 }
             }
         });
-        let resolved = futures::future::join_all(lookups).await;
+        let resolved: Vec<Vec<SocketAddr>> = futures::stream::iter(lookups).buffered(8).collect().await;
 
         // Interleave IPs across servers so the first N endpoints cover as many hosts as possible.
         let mut per_server: Vec<Vec<(CdnServerInfo, Option<SocketAddr>)>> = Vec::new();
@@ -249,17 +295,20 @@ impl CdnPool {
             }
         }
 
+        // Fail fast if TLS verifier setup fails before spinning up endpoint slots.
+        shared_tls_config(true)?;
         let mut endpoints = Vec::with_capacity(ordered.len());
         for (id, (server, addr)) in ordered.into_iter().enumerate() {
             let https = server.https && lancache_ip.is_none();
-            let client = build_client(&server.vhost, addr, cfg.per_server, lancache_ip.is_some())?;
             endpoints.push(Arc::new(Endpoint {
                 id,
                 host: server.host.clone(),
                 vhost: server.vhost.clone(),
                 addr,
                 https,
-                client,
+                per_server: cfg.per_server,
+                lancache: lancache_ip.is_some(),
+                client: OnceLock::new(),
                 inflight: AtomicUsize::new(0),
                 bytes: AtomicU64::new(0),
                 requests: AtomicU64::new(0),
@@ -515,8 +564,12 @@ impl CdnPool {
     }
 
     async fn get_once(&self, ep: &Endpoint, path: &str, token: Option<&str>, expected_len: Option<u64>) -> Outcome {
+        let client = match ep.client() {
+            Ok(c) => c,
+            Err(e) => return Outcome::Failed(e),
+        };
         let url = self.url(ep, path, token);
-        let req = ep.client.get(&url);
+        let req = client.get(&url);
         let resp = match tokio::time::timeout(REQUEST_TIMEOUT, req.send()).await {
             Err(_) => return Outcome::Failed(Error::Timeout(format!("{} did not respond", ep.label()))),
             Ok(Err(e)) => return Outcome::Failed(Error::Http(e)),
@@ -545,14 +598,17 @@ impl CdnPool {
                 ep.label()
             )));
         }
-        let cap = content_len.or(expected_len).unwrap_or(1 << 20) as usize;
+        let cap = content_len
+            .or(expected_len)
+            .unwrap_or(64 * 1024)
+            .min(16 * 1024 * 1024) as usize;
         let body = async {
             let mut resp = resp;
-            let mut buf = BytesMut::with_capacity(cap);
+            let mut buf = Vec::with_capacity(cap);
             while let Some(part) = resp.chunk().await? {
                 buf.extend_from_slice(&part);
             }
-            Ok::<_, reqwest::Error>(buf.freeze())
+            Ok::<_, reqwest::Error>(buf)
         };
         let data = match tokio::time::timeout(BODY_TIMEOUT, body).await {
             Err(_) => return Outcome::Failed(Error::Timeout(format!("body from {}", ep.label()))),
@@ -572,7 +628,7 @@ impl CdnPool {
     }
 
     /// One request on a reserved slot, including the 403 → auth token → retry dance.
-    async fn fetch_on(self: &Arc<Self>, slot: Slot, depot: DepotRef, path: &str, expected_len: Option<u64>) -> (usize, Result<Bytes, Outcome>) {
+    async fn fetch_on(self: &Arc<Self>, slot: Slot, depot: DepotRef, path: &str, expected_len: Option<u64>) -> (usize, Result<Vec<u8>, Outcome>) {
         let ep = slot.endpoint.clone();
         let mut token = self.cached_token(depot, &ep.host);
         let mut tried_token = false;
@@ -611,7 +667,7 @@ impl CdnPool {
     }
 
     /// Download `path` with retries across endpoints. Returns the data and the endpoint id.
-    pub async fn download(self: &Arc<Self>, depot: DepotRef, path: &str, expected_len: Option<u64>, mut exclude: Vec<usize>) -> Result<(Bytes, usize)> {
+    pub async fn download(self: &Arc<Self>, depot: DepotRef, path: &str, expected_len: Option<u64>, mut exclude: Vec<usize>) -> Result<(Vec<u8>, usize)> {
         let mut last_err: Option<Error> = None;
         let mut not_found = 0usize;
         for attempt in 0..MAX_ATTEMPTS {
@@ -705,9 +761,9 @@ impl CdnPool {
     }
 
     /// The primary request is slow: race it against a different endpoint if one is idle.
-    async fn hedge<F>(self: &Arc<Self>, primary: F, h: Hedge<'_>, exclude: &[usize]) -> (usize, Result<Bytes, Outcome>)
+    async fn hedge<F>(self: &Arc<Self>, primary: F, h: Hedge<'_>, exclude: &[usize]) -> (usize, Result<Vec<u8>, Outcome>)
     where
-        F: std::future::Future<Output = (usize, Result<Bytes, Outcome>)> + Unpin,
+        F: std::future::Future<Output = (usize, Result<Vec<u8>, Outcome>)> + Unpin,
     {
         let Ok(_permit) = self.hedges.try_acquire() else {
             return primary.await;

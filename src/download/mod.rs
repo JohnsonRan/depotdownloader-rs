@@ -680,11 +680,25 @@ impl<'a> ContentDownloader<'a> {
             depot_config.save()?;
         }
 
+        struct ManifestPair {
+            current: DepotManifest,
+            previous: Option<DepotManifest>,
+            unchanged: bool,
+        }
+
         let fetches = depots.iter().zip(&last_ids).map(|(d, &last)| {
             let steam = self.steam.clone();
             let pool = pool.clone();
             let anonymous = self.steam.is_anonymous();
-            async move { obtain_manifests(&steam, &pool, d, last, anonymous).await }
+            async move {
+                obtain_manifests(&steam, &pool, d, last, anonymous)
+                    .await
+                    .map(|(current, previous, unchanged)| ManifestPair {
+                        current,
+                        previous,
+                        unchanged,
+                    })
+            }
         });
         let manifests = futures::future::join_all(fetches).await;
 
@@ -692,68 +706,115 @@ impl<'a> ContentDownloader<'a> {
             info: DepotDownloadInfo,
             manifest: DepotManifest,
             previous: Option<DepotManifest>,
-            files: Vec<FileData>,
-            names: HashSet<String>,
+            unchanged: bool,
         }
 
-        let mut prepared = Vec::new();
+        let mut prepared = Vec::with_capacity(depots.len());
         for (info, result) in depots.into_iter().zip(manifests) {
-            let (manifest, previous) = result?;
+            let pair = result?;
             if self.cancel.load(Ordering::SeqCst) {
                 return Err(Error::Cancelled);
             }
             println!(
                 "Manifest {} ({}) for depot {}",
                 info.manifest_id,
-                format_unix_time(manifest.creation_time),
+                format_unix_time(pair.current.creation_time),
                 info.depot_id
             );
             if self.cfg.manifest_only {
-                dump_manifest(&info, &manifest)?;
+                dump_manifest(&info, &pair.current)?;
                 continue;
             }
-            let files: Vec<FileData> = manifest
-                .files
-                .iter()
-                .filter(|f| self.cfg.file_filter.as_ref().is_none_or(|ff| ff.matches(&f.name)))
-                .cloned()
-                .collect();
-            let names = files.iter().map(|f| f.name.clone()).collect();
+            let mut manifest = pair.current;
+            if let Some(ff) = self.cfg.file_filter.as_ref() {
+                manifest.files.retain(|f| ff.matches(&f.name));
+            }
             prepared.push(Prepared {
                 info,
                 manifest,
-                previous,
-                files,
-                names,
+                previous: pair.previous,
+                unchanged: pair.unchanged,
             });
         }
         if self.cfg.manifest_only {
             return Ok(());
         }
 
-        let all_names: HashSet<String> = prepared.iter().flat_map(|p| p.names.iter().cloned()).collect();
+        let any_previous = prepared.iter().any(|p| p.previous.is_some());
+        let all_names: HashSet<String> = if any_previous && self.cfg.install_dir.is_some() {
+            prepared
+                .iter()
+                .flat_map(|p| p.manifest.files.iter().map(|f| f.name.clone()))
+                .collect()
+        } else {
+            HashSet::new()
+        };
+
+        let mut obsolete_per_depot: Vec<Vec<PathBuf>> = Vec::with_capacity(prepared.len());
+        for p in &prepared {
+            let mut obsolete = Vec::new();
+            if let Some(prev) = &p.previous {
+                let use_all = self.cfg.install_dir.is_some();
+                let local_names: HashSet<&str> = if use_all {
+                    HashSet::new()
+                } else {
+                    p.manifest.files.iter().map(|f| f.name.as_str()).collect()
+                };
+                for f in &prev.files {
+                    let included = self.cfg.file_filter.as_ref().is_none_or(|ff| ff.matches(&f.name));
+                    let kept = if use_all {
+                        all_names.contains(&f.name)
+                    } else {
+                        local_names.contains(f.name.as_str())
+                    };
+                    if !included || kept {
+                        continue;
+                    }
+                    obsolete.push(join_manifest_path(&p.info.install_dir, &f.name));
+                }
+            }
+            obsolete_per_depot.push(obsolete);
+        }
+        drop(all_names);
 
         // Writing every depot into one directory: the last depot claims a path.
-        if self.cfg.install_dir.is_some() {
+        if self.cfg.install_dir.is_some() && prepared.len() > 1 {
             let mut claimed: HashSet<String> = HashSet::new();
             for p in prepared.iter_mut().rev() {
-                p.files.retain(|f| !claimed.contains(&f.name));
-                claimed.extend(p.names.iter().cloned());
+                p.manifest.files.retain(|f| !claimed.contains(&f.name));
+                for f in &p.manifest.files {
+                    claimed.insert(f.name.clone());
+                }
             }
         }
 
+        let cpu = rayon::ThreadPoolBuilder::new()
+            .num_threads(self.cfg.engine.cpu_threads.max(1))
+            .thread_name(|i| format!("chunk-worker-{i}"))
+            .build()
+            .map_err(|e| Error::other(format!("failed to start worker threads: {e}")))?;
+
+        struct DepotCommit {
+            depot_id: u32,
+            manifest_id: u64,
+            obsolete: Vec<PathBuf>,
+        }
+
         // Plan every file in parallel: create directories, pre-allocate, validate, reuse chunks.
+        // Drop manifests as each depot is planned so only chunk jobs remain during download.
         let verify_all = self.cfg.verify_all;
         let verbose = self.cfg.engine.verbose;
         let plan_start = Instant::now();
-        let mut tasks = Vec::new();
-        for p in &prepared {
+        let mut tasks = Vec::with_capacity(prepared.len());
+        let mut commits = Vec::with_capacity(prepared.len());
+        for (p, obsolete) in prepared.into_iter().zip(obsolete_per_depot) {
             let install_dir = &p.info.install_dir;
             let staging_dir = install_dir.join(CONFIG_DIR).join("staging");
-            for f in p.files.iter().filter(|f| f.is_dir()) {
+            for f in p.manifest.files.iter().filter(|f| f.is_dir()) {
                 fs::create_dir_all(join_manifest_path(install_dir, &f.name))?;
             }
             let parents: HashSet<PathBuf> = p
+                .manifest
                 .files
                 .iter()
                 .filter(|f| !f.is_dir())
@@ -768,12 +829,22 @@ impl<'a> ContentDownloader<'a> {
                 .as_ref()
                 .map(|m| m.files.iter().map(|f| (f.name.as_str(), f)).collect())
                 .unwrap_or_default();
-            let planned: Vec<Result<plan::PlannedFile>> = p
-                .files
-                .par_iter()
-                .filter(|f| !f.is_dir())
-                .map(|f| plan_file(install_dir, &staging_dir, f, old_by_name.get(f.name.as_str()).copied(), verify_all, verbose))
-                .collect();
+            let files_ref = &p.manifest.files;
+            let unchanged = p.unchanged;
+            let planned: Vec<Result<plan::PlannedFile>> = cpu.install(|| {
+                files_ref
+                    .par_iter()
+                    .filter(|f| !f.is_dir())
+                    .map(|f| {
+                        let old = if unchanged {
+                            Some(f)
+                        } else {
+                            old_by_name.get(f.name.as_str()).copied()
+                        };
+                        plan_file(install_dir, &staging_dir, f, old, verify_all, verbose)
+                    })
+                    .collect()
+            });
             let mut files = Vec::new();
             for r in planned {
                 let pf = r?;
@@ -793,53 +864,50 @@ impl<'a> ContentDownloader<'a> {
                 key: p.info.key,
                 files,
             });
+            commits.push(DepotCommit {
+                depot_id: p.info.depot_id,
+                manifest_id: p.info.manifest_id,
+                obsolete,
+            });
         }
         tracing::debug!("planned files in {:?}", plan_start.elapsed());
 
-        let stats = engine::run(pool, tasks, self.cfg.engine.clone(), self.cancel.clone()).await?;
+        let stats = engine::run_with_pool(pool, tasks, self.cfg.engine.clone(), cpu, self.cancel.clone()).await?;
 
         let mut total_c = 0;
         let mut total_u = 0;
-        for (p, s) in prepared.iter().zip(&stats) {
-            if let Some(prev) = &p.previous {
-                let keep = if self.cfg.install_dir.is_none() { &p.names } else { &all_names };
-                for f in &prev.files {
-                    let included = self.cfg.file_filter.as_ref().is_none_or(|ff| ff.matches(&f.name));
-                    if !included || keep.contains(&f.name) {
-                        continue;
-                    }
-                    let path = join_manifest_path(&p.info.install_dir, &f.name);
-                    if path.is_file() && fs::remove_file(&path).is_ok() {
-                        println!("Deleted {}", path.display());
-                    }
+        for (c, s) in commits.iter().zip(&stats) {
+            for path in &c.obsolete {
+                if path.is_file() && fs::remove_file(path).is_ok() {
+                    println!("Deleted {}", path.display());
                 }
             }
-            depot_config.set_installed_manifest(p.info.depot_id, p.info.manifest_id);
+            depot_config.set_installed_manifest(c.depot_id, c.manifest_id);
             depot_config.save()?;
             println!(
                 "Depot {} - Downloaded {} bytes ({} bytes uncompressed)",
-                p.info.depot_id, s.compressed, s.uncompressed
+                c.depot_id, s.compressed, s.uncompressed
             );
             total_c += s.compressed;
             total_u += s.uncompressed;
-            let _ = &p.manifest;
         }
         println!(
             "Total downloaded: {total_c} bytes ({total_u} bytes uncompressed) from {} depots",
-            prepared.len()
+            commits.len()
         );
         Ok(())
     }
 }
 
 /// Load the previously installed manifest and obtain the requested one (cache or CDN).
+/// Returns `(current, previous, unchanged)` where `unchanged` means `current` also serves as `previous`.
 async fn obtain_manifests(
     steam: &Arc<SteamClient>,
     pool: &Arc<CdnPool>,
     depot: &DepotDownloadInfo,
     last_manifest_id: u64,
     anonymous: bool,
-) -> Result<(DepotManifest, Option<DepotManifest>)> {
+) -> Result<(DepotManifest, Option<DepotManifest>, bool)> {
     println!("Processing depot {}", depot.depot_id);
     let config_dir = depot.install_dir.join(CONFIG_DIR);
 
@@ -860,14 +928,14 @@ async fn obtain_manifests(
     };
 
     if last_manifest_id == depot.manifest_id
-        && let Some(old) = &old
+        && let Some(old) = old
     {
         println!("Already have manifest {} for depot {}.", depot.manifest_id, depot.depot_id);
-        return Ok((old.clone(), Some(old.clone())));
+        return Ok((old, None, true));
     }
     if let Some(m) = load(depot.manifest_id, true) {
         println!("Already have manifest {} for depot {}.", depot.manifest_id, depot.depot_id);
-        return Ok((m, old));
+        return Ok((m, old, false));
     }
 
     println!("Downloading depot {} manifest", depot.depot_id);
@@ -919,7 +987,7 @@ async fn obtain_manifests(
                         if let Err(e) = m.save_to_dir(&config_dir) {
                             println!("Warning: failed to cache manifest {}: {e}", depot.manifest_id);
                         }
-                        return Ok((m, old));
+                        return Ok((m, old, false));
                     }
                     Err(e) => {
                         pool.report_corrupt(endpoint);

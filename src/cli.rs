@@ -166,7 +166,7 @@ pub fn print_usage() {
     println!("  -cdn <host[,host...]>    - only use these CDN hosts.");
     println!("  -no-hedge                - do not re-request slow chunks from a second CDN endpoint.");
     println!("  -ipv6                    - also connect to CDN endpoints over IPv6.");
-    println!("  -threads <#>             - worker threads for decryption, decompression and writes. (default: logical CPUs)");
+    println!("  -threads <#>             - worker threads for decryption, decompression and writes. (default: logical CPUs, max 8)");
     println!("  -no-progress             - print periodic status lines instead of a progress bar.");
     println!("  -verbose                 - print every validated and finished file.");
     println!();

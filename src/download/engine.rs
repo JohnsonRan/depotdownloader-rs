@@ -2,6 +2,7 @@
 //! [`CdnPool`], decrypted/decompressed/verified on a rayon pool and written with
 //! positional writes straight into the pre-allocated target files.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::path::PathBuf;
@@ -9,14 +10,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
 use futures::StreamExt;
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
 
 use crate::cdn::{CdnPool, DepotRef};
-use crate::depot::chunk::process_chunk;
+use crate::depot::chunk::process_chunk_into;
 use crate::depot::crypto::DepotKey;
 use crate::depot::manifest::{ChunkData, ChunkId};
 use crate::error::{Error, Result};
@@ -125,6 +125,13 @@ struct Ctx {
     verbose: bool,
 }
 
+const MAX_RETAINED_CHUNK_OUT: usize = 4 * 1024 * 1024;
+const TRIMMED_CHUNK_OUT: usize = 1024 * 1024;
+
+thread_local! {
+    static CHUNK_OUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
 async fn on_cpu<T: Send + 'static>(pool: &rayon::ThreadPool, f: impl FnOnce() -> T + Send + 'static) -> T {
     let (tx, rx) = oneshot::channel();
     pool.spawn(move || {
@@ -133,15 +140,24 @@ async fn on_cpu<T: Send + 'static>(pool: &rayon::ThreadPool, f: impl FnOnce() ->
     rx.await.expect("chunk worker panicked")
 }
 
-fn into_vec(b: Bytes) -> Vec<u8> {
-    match b.try_into_mut() {
-        Ok(m) => m.into(),
-        Err(b) => b.to_vec(),
-    }
-}
-
 /// Download every chunk in `depots`, deduplicating identical chunks within a depot.
 pub async fn run(pool: Arc<CdnPool>, depots: Vec<DepotTask>, cfg: EngineConfig, cancel: Arc<AtomicBool>) -> Result<Vec<DepotStats>> {
+    let cpu = rayon::ThreadPoolBuilder::new()
+        .num_threads(cfg.cpu_threads.max(1))
+        .thread_name(|i| format!("chunk-worker-{i}"))
+        .build()
+        .map_err(|e| Error::other(format!("failed to start worker threads: {e}")))?;
+    run_with_pool(pool, depots, cfg, cpu, cancel).await
+}
+
+/// Download every chunk in `depots` using an existing rayon `cpu` pool.
+pub(crate) async fn run_with_pool(
+    pool: Arc<CdnPool>,
+    depots: Vec<DepotTask>,
+    cfg: EngineConfig,
+    cpu: rayon::ThreadPool,
+    cancel: Arc<AtomicBool>,
+) -> Result<Vec<DepotStats>> {
     let mut jobs: Vec<Job> = Vec::new();
     let mut index: HashMap<(usize, ChunkId), usize> = HashMap::new();
     let mut total: u64 = 0;
@@ -178,6 +194,7 @@ pub async fn run(pool: Arc<CdnPool>, depots: Vec<DepotTask>, cfg: EngineConfig, 
             }
         }
     }
+    drop(index);
 
     let n_depots = depot_refs.len();
     if jobs.is_empty() {
@@ -197,12 +214,6 @@ pub async fn run(pool: Arc<CdnPool>, depots: Vec<DepotTask>, cfg: EngineConfig, 
     } else {
         ProgressBar::hidden()
     };
-
-    let cpu = rayon::ThreadPoolBuilder::new()
-        .num_threads(cfg.cpu_threads.max(1))
-        .thread_name(|i| format!("chunk-worker-{i}"))
-        .build()
-        .map_err(|e| Error::other(format!("failed to start worker threads: {e}")))?;
 
     let unique = jobs.len();
     let ctx = Arc::new(Ctx {
@@ -349,7 +360,7 @@ async fn run_job(ctx: &Arc<Ctx>, job: Job) -> Result<()> {
         if ctx.cancel.load(Ordering::SeqCst) {
             return Err(Error::Cancelled);
         }
-        let (data, endpoint) = ctx.pool.download(depot, &path, expected, exclude.clone()).await.map_err(|e| {
+        let (mut data, endpoint) = ctx.pool.download(depot, &path, expected, exclude.clone()).await.map_err(|e| {
             Error::other(format!(
                 "Failed to find any server with chunk {chunk_hex} for depot {}: {e}",
                 depot.depot_id
@@ -361,11 +372,22 @@ async fn run_job(ctx: &Arc<Ctx>, job: Job) -> Result<()> {
         let chunk = job.chunk.clone();
         let t = targets.clone();
         let res = on_cpu(&ctx.cpu, move || -> Result<u64> {
-            let out = process_chunk(into_vec(data), &key, chunk.uncompressed_len, chunk.checksum)?;
-            for (slot, offset) in t.iter() {
-                slot.write_at(&out, *offset)?;
-            }
-            Ok(out.len() as u64 * t.len() as u64)
+            CHUNK_OUT.with(|cell| {
+                let mut out = cell.borrow_mut();
+                let res = (|| -> Result<u64> {
+                    process_chunk_into(&mut data, &key, chunk.uncompressed_len, chunk.checksum, &mut out)?;
+                    drop(data);
+                    for (slot, offset) in t.iter() {
+                        slot.write_at(&out, *offset)?;
+                    }
+                    Ok(out.len() as u64 * t.len() as u64)
+                })();
+                out.clear();
+                if out.capacity() > MAX_RETAINED_CHUNK_OUT {
+                    out.shrink_to(TRIMMED_CHUNK_OUT);
+                }
+                res
+            })
         })
         .await;
 

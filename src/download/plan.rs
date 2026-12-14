@@ -1,6 +1,7 @@
 //! Per-file planning before downloading: pre-allocation, validation of existing files and
 //! delta reuse of chunks from the previously installed manifest.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -26,6 +27,25 @@ pub fn join_manifest_path(root: &Path, name: &str) -> PathBuf {
 
 pub fn display_path(p: &Path) -> String {
     p.display().to_string()
+}
+
+const MAX_RETAINED_VERIFY_BUF: usize = 4 * 1024 * 1024;
+const TRIMMED_VERIFY_BUF: usize = 1024 * 1024;
+
+thread_local! {
+    static VERIFY_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+fn with_verify_buf<R>(f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+    VERIFY_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        let res = f(&mut buf);
+        buf.clear();
+        if buf.capacity() > MAX_RETAINED_VERIFY_BUF {
+            buf.shrink_to(TRIMMED_VERIFY_BUF);
+        }
+        res
+    })
 }
 
 fn read_exact_at(f: &mut File, offset: u64, buf: &mut [u8]) -> std::io::Result<bool> {
@@ -92,10 +112,10 @@ pub fn plan_file(
     #[cfg(unix)]
     if !file.link_target.is_empty() {
         let target = file.link_target.replace('\\', "/");
-        if let Ok(existing) = fs::read_link(&final_path) {
-            if existing == Path::new(&target) {
-                return Ok(PlannedFile { path: final_path, needed: Vec::new() });
-            }
+        if let Ok(existing) = fs::read_link(&final_path)
+            && existing == Path::new(&target)
+        {
+            return Ok(PlannedFile { path: final_path, needed: Vec::new() });
         }
         let _ = fs::remove_file(&final_path);
         std::os::unix::fs::symlink(&target, &final_path)?;
@@ -143,13 +163,15 @@ fn validate_in_place(path: &Path, file: &FileData) -> Result<Vec<ChunkData>> {
     }
     let mut chunks: Vec<&ChunkData> = file.chunks.iter().collect();
     chunks.sort_by_key(|c| c.offset);
-    let mut buf = Vec::new();
     let mut needed = Vec::new();
-    for c in chunks {
-        if !chunk_matches(&mut f, c.offset, c.uncompressed_len, c.checksum, &mut buf)? {
-            needed.push(c.clone());
+    with_verify_buf(|buf| -> Result<()> {
+        for c in chunks {
+            if !chunk_matches(&mut f, c.offset, c.uncompressed_len, c.checksum, buf)? {
+                needed.push(c.clone());
+            }
         }
-    }
+        Ok(())
+    })?;
     Ok(needed)
 }
 
@@ -174,14 +196,16 @@ fn update_from_old(
     let mut copies = Vec::new();
     {
         let mut f = File::open(final_path)?;
-        let mut buf = Vec::new();
-        for (o, n) in matches {
-            if chunk_matches(&mut f, o.offset, o.uncompressed_len, o.checksum, &mut buf)? {
-                copies.push((o, n));
-            } else {
-                needed.push(n.clone());
+        with_verify_buf(|buf| -> Result<()> {
+            for (o, n) in matches {
+                if chunk_matches(&mut f, o.offset, o.uncompressed_len, o.checksum, buf)? {
+                    copies.push((o, n));
+                } else {
+                    needed.push(n.clone());
+                }
             }
-        }
+            Ok(())
+        })?;
     }
 
     if copies.iter().all(|(o, n)| o.offset == n.offset) {
@@ -202,16 +226,18 @@ fn update_from_old(
         let mut dst = File::create(final_path)?;
         dst.set_len(file.size)
             .map_err(|e| Error::other(format!("Failed to resize file to expected size {}: {e}", final_path.display())))?;
-        let mut buf = Vec::new();
-        for (o, n) in copies {
-            buf.resize(o.uncompressed_len as usize, 0);
-            if !read_exact_at(&mut src, o.offset, &mut buf)? {
-                needed.push(n.clone());
-                continue;
+        with_verify_buf(|buf| -> Result<()> {
+            for (o, n) in copies {
+                buf.resize(o.uncompressed_len as usize, 0);
+                if !read_exact_at(&mut src, o.offset, buf)? {
+                    needed.push(n.clone());
+                    continue;
+                }
+                dst.seek(SeekFrom::Start(n.offset))?;
+                dst.write_all(buf)?;
             }
-            dst.seek(SeekFrom::Start(n.offset))?;
-            dst.write_all(&buf)?;
-        }
+            Ok(())
+        })?;
     }
     fs::remove_file(staging_path)?;
     Ok(needed)
