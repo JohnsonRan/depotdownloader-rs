@@ -3,6 +3,7 @@
 
 pub mod engine;
 pub mod fs_opt;
+mod language;
 pub mod plan;
 
 use std::collections::{HashMap, HashSet};
@@ -1046,6 +1047,12 @@ impl<'a> ContentDownloader<'a> {
             )));
         }
 
+        let language = language.unwrap_or_else(|| {
+            language::default_language(
+                self.app_section(app_id, "common"),
+                self.app_section(app_id, "depots"),
+            )
+        });
         let selected = select_depots(
             self.app_section(app_id, "depots"),
             app_id,
@@ -1053,7 +1060,7 @@ impl<'a> ContentDownloader<'a> {
             DepotFilter {
                 os: os.unwrap_or(steam_os()),
                 arch: arch.unwrap_or(steam_arch()),
-                language: language.unwrap_or("english"),
+                language,
                 all_platforms: self.cfg.all_platforms,
                 all_archs: self.cfg.all_archs,
                 all_languages: self.cfg.all_languages,
@@ -1175,6 +1182,16 @@ impl<'a> ContentDownloader<'a> {
             }
         } else {
             println!("Using app branch: '{branch}'.");
+            let language = language.unwrap_or_else(|| {
+                let lang = language::default_language(
+                    self.app_section(app_id, "common"),
+                    self.app_section(app_id, "depots"),
+                );
+                if !self.cfg.all_languages && depot_manifest_ids.is_empty() {
+                    println!("Using language: '{lang}'.");
+                }
+                lang
+            });
             let selected = select_depots(
                 self.app_section(app_id, "depots"),
                 app_id,
@@ -1182,7 +1199,7 @@ impl<'a> ContentDownloader<'a> {
                 DepotFilter {
                     os: os.unwrap_or(steam_os()),
                     arch: arch.unwrap_or(steam_arch()),
-                    language: language.unwrap_or("english"),
+                    language,
                     all_platforms: self.cfg.all_platforms,
                     all_archs: self.cfg.all_archs,
                     all_languages: self.cfg.all_languages,

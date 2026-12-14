@@ -62,7 +62,9 @@ depotdownloader -app 730 -dir ./cs2 -check-updates -languages-only -language sch
   overrides the directory.
 - **Selection:** `-depot` accepts space-separated IDs. To pin versions, provide
   one `-manifest` ID per depot in the same order. Steam may restrict older manifests.
-  Use `-branch NAME` to choose a branch.
+  Use `-branch NAME` to choose a branch. Language depots follow the system's UI
+  language when the app offers it, and english otherwise; `-language english`
+  restores upstream's default.
 - **Destination:** without `-dir`, files go under `depots/<depot>/<build>/`.
   Use a dedicated directory for `-dir`: updates can remove obsolete depot files.
   Rerun the same command after an interruption. An interrupted update resumes from

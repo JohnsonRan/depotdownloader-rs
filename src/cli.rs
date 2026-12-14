@@ -262,7 +262,7 @@ pub fn print_usage() {
         "  -all-languages           - download all language-specific depots when -app is used."
     );
     println!(
-        "  -language <lang>         - the language for which to download the game (default: english)"
+        "  -language <lang>         - the language for which to download the game (default: the system language if the app offers it, otherwise english)"
     );
     println!("  -lowviolence             - download low violence depots when -app is used.");
     println!();
