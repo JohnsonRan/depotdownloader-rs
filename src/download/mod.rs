@@ -193,6 +193,8 @@ pub struct SelectedDepot {
     pub language: Option<String>,
     pub low_violence: bool,
     pub shared_install: bool,
+    /// Optional DLC content (`config/optionaldlc`), left unticked by Steam.
+    pub optional_dlc: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -234,6 +236,7 @@ fn selected_depot_from_section(
         language: non_empty("language"),
         low_violence: config.is_valid() && config.get("lowviolence").as_bool(),
         shared_install: section.get("sharedinstall").as_bool(),
+        optional_dlc: config.is_valid() && config.get("optionaldlc").as_bool(),
     }
 }
 
@@ -309,6 +312,10 @@ fn select_depots(
                 continue;
             }
             if !filter.low_violence && depot.low_violence {
+                continue;
+            }
+            // Steam leaves optional DLC unticked; -depot can still request it.
+            if depot.optional_dlc {
                 continue;
             }
             selected.push(depot);
@@ -2396,5 +2403,38 @@ mod tests {
             (INVALID_MANIFEST_ID, None)
         );
         assert_eq!(trusted_base(invalid, None, 2), (INVALID_MANIFEST_ID, None));
+    }
+
+    #[test]
+    fn select_depots_leaves_optional_dlc_unless_requested() {
+        let app = KeyValue::parse_text(
+            br#""appinfo" {
+                "depots" {
+                    "435151" { "config" { "oslist" "windows" } }
+                    "717550" { "dlcappid" "717550" "config" { "oslist" "windows" "optionaldlc" "717550" } }
+                    "880640" { "dlcappid" "880640" "config" { "oslist" "windows" } }
+                }
+            }"#,
+        )
+        .unwrap();
+        let filter = DepotFilter {
+            os: "windows",
+            arch: "64",
+            language: "english",
+            all_platforms: false,
+            all_archs: false,
+            all_languages: false,
+            languages_only: false,
+            low_violence: false,
+        };
+        let ids = |requested: &[(u32, u64)]| {
+            select_depots(app.find("depots"), 435150, requested, filter)
+                .unwrap()
+                .iter()
+                .map(|d| d.depot_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&[]), [435151, 880640]);
+        assert_eq!(ids(&[(717550, INVALID_MANIFEST_ID)]), [717550]);
     }
 }
