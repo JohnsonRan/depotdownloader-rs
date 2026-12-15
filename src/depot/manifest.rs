@@ -303,6 +303,19 @@ impl DepotManifest {
                 },
             });
         }
+        // Steam's depotcache orders files by upper-cased name; following it makes the output
+        // byte-identical to the manifest Steam keeps for an installed depot.
+        if !self.filenames_encrypted {
+            let upper = |m: &FileMapping| {
+                m.filename
+                    .as_deref()
+                    .unwrap_or_default()
+                    .bytes()
+                    .map(|b| b.to_ascii_uppercase())
+                    .collect::<Vec<u8>>()
+            };
+            payload.mappings.sort_by_cached_key(upper);
+        }
         let payload_bytes = payload.encode_to_vec();
 
         let mut crc = crc32fast::Hasher::new();
@@ -482,6 +495,40 @@ mod tests {
         assert_eq!(parsed.files[0].name, "bin/game.exe");
         assert_eq!(parsed.files[0].chunks[0].id, ChunkId([2; 20]));
         assert_eq!(parsed.encrypted_crc, 42);
+    }
+
+    #[test]
+    fn serialize_orders_files_like_steams_depotcache() {
+        let mut m = sample();
+        let template = m.files[0].clone();
+        m.files = [
+            "Data/Sound/a.pak",
+            "Data/SoundBanks.pak",
+            "Data/Sound",
+            "Data/Shared_1.pak",
+        ]
+        .into_iter()
+        .map(|name| FileData {
+            name: name.into(),
+            ..template.clone()
+        })
+        .collect();
+        let names: Vec<String> = DepotManifest::parse(&m.serialize())
+            .unwrap()
+            .files
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
+        // Upper-cased, 'B' sorts before '\', unlike lower-cased 'b'.
+        assert_eq!(
+            names,
+            [
+                "Data/Shared_1.pak",
+                "Data/Sound",
+                "Data/SoundBanks.pak",
+                "Data/Sound/a.pak"
+            ]
+        );
     }
 
     #[test]
