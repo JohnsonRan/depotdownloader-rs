@@ -290,7 +290,9 @@ pub fn print_usage() {
         "  -no-mobile               - prefer entering a 2FA code instead of prompting to accept in the Steam mobile app"
     );
     println!();
-    println!("  -dir <installdir>        - the directory in which to place downloaded files.");
+    println!(
+        "  -dir <installdir>        - the directory in which to place downloaded files. Under <library>/steamapps/common/, also writes Steam's appmanifest."
+    );
     println!(
         "  -filelist <file.txt>     - the name of a local file that contains a list of files to download (from the manifest)."
     );

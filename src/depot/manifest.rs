@@ -30,6 +30,7 @@ pub mod flags {
     pub const HIDDEN: u32 = 16;
     pub const EXECUTABLE: u32 = 32;
     pub const DIRECTORY: u32 = 64;
+    pub const INSTALL_SCRIPT: u32 = 256;
     pub const SYMLINK: u32 = 512;
 }
 

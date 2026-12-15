@@ -1,6 +1,7 @@
 //! Port of DepotDownloader's `ContentDownloader`: resolves apps, branches and depots,
 //! fetches manifests and drives the download engine.
 
+mod appmanifest;
 pub mod engine;
 pub mod fs_opt;
 mod language;
@@ -22,7 +23,7 @@ use regex::Regex;
 
 use crate::cdn::{self, CdnPool, DepotRef, PoolConfig};
 use crate::depot::crypto::DepotKey;
-use crate::depot::manifest::{DepotManifest, FileData, format_unix_time};
+use crate::depot::manifest::{DepotManifest, FileData, flags as manifest_flags, format_unix_time};
 use crate::error::{Error, Result};
 use crate::steam::client::SteamClient;
 use crate::steam::kv::KeyValue;
@@ -647,6 +648,18 @@ struct DepotDownloadInfo {
     key: DepotKey,
 }
 
+/// What a committed depot contributes to the app's Steam appmanifest.
+struct DepotSummary {
+    depot_id: u32,
+    manifest_id: u64,
+    /// Total size of every file in the manifest.
+    size: u64,
+    /// Bytes of the files this depot wrote, after other depots claimed shared paths.
+    size_on_disk: u64,
+    /// The manifest's install script, with `\` separators as Steam records it.
+    install_script: Option<String>,
+}
+
 pub struct ContentDownloader<'a> {
     steam: Arc<SteamClient>,
     cfg: DownloadConfig,
@@ -1187,7 +1200,11 @@ impl<'a> ContentDownloader<'a> {
                     .map(|(_, m)| (workshop_depot, m))
                     .collect();
             }
-        } else {
+        }
+        let mut library = None;
+        let mut shared_depots = Vec::new();
+        let mut library_language = String::new();
+        if !is_ugc {
             println!("Using app branch: '{branch}'.");
             let language = language.unwrap_or_else(|| {
                 let lang = language::default_language(
@@ -1199,6 +1216,9 @@ impl<'a> ContentDownloader<'a> {
                 }
                 lang
             });
+            library =
+                self.steam_library_install(app_id, &depot_manifest_ids, os, arch, low_violence);
+            library_language = language.to_ascii_lowercase();
             let selected = select_depots(
                 self.app_section(app_id, "depots"),
                 app_id,
@@ -1214,10 +1234,16 @@ impl<'a> ContentDownloader<'a> {
                     low_violence,
                 },
             )?;
-            depot_manifest_ids = selected
-                .into_iter()
-                .map(|s| (s.depot_id, s.manifest_id))
-                .collect();
+            depot_manifest_ids = Vec::with_capacity(selected.len());
+            for s in selected {
+                // Steam installs shared redistributables into their own app, not the game folder.
+                let from = self.depot_proxy_app_id(s.depot_id, app_id);
+                if library.is_some() && s.shared_install && from != INVALID_APP_ID {
+                    shared_depots.push((s.depot_id, from));
+                } else {
+                    depot_manifest_ids.push((s.depot_id, s.manifest_id));
+                }
+            }
         }
 
         let mut infos = Vec::new();
@@ -1231,12 +1257,116 @@ impl<'a> ContentDownloader<'a> {
         }
         println!();
 
-        match self.download_steam3(app_id, infos).await {
+        let committed = match self.download_steam3(app_id, infos).await {
             Err(Error::Cancelled) => {
                 println!("App {app_id} was not completely downloaded.");
-                Err(Error::Cancelled)
+                return Err(Error::Cancelled);
             }
-            other => other,
+            other => other?,
+        };
+        if let Some(library) = library
+            && !committed.is_empty()
+        {
+            self.write_app_manifest(
+                app_id,
+                branch,
+                &library,
+                &committed,
+                shared_depots,
+                library_language,
+            );
+        }
+        Ok(())
+    }
+
+    /// The Steam library install this download fills, when it picks the depots Steam itself
+    /// would, so that an appmanifest can hand the install over to Steam.
+    fn steam_library_install(
+        &self,
+        app_id: u32,
+        requested: &[(u32, u64)],
+        os: Option<&str>,
+        arch: Option<&str>,
+        low_violence: bool,
+    ) -> Option<appmanifest::LibraryInstall> {
+        if self.cfg.manifest_only {
+            return None;
+        }
+        let install = appmanifest::LibraryInstall::find(self.cfg.install_dir.as_deref()?, app_id)?;
+        let path = install.manifest_path.display();
+        let custom = !requested.is_empty()
+            || self.cfg.file_filter.is_some()
+            || self.cfg.all_platforms
+            || self.cfg.all_archs
+            || self.cfg.all_languages
+            || self.cfg.languages_only
+            || low_violence
+            || os.is_some_and(|o| !o.eq_ignore_ascii_case(steam_os()))
+            || arch.is_some_and(|a| a != steam_arch());
+        if custom {
+            println!("Not writing {path}: Steam would install a different set of files.");
+            return None;
+        }
+        if self.steam.is_anonymous() {
+            println!("Not writing {path}: Steam needs the owning account, not an anonymous one.");
+            return None;
+        }
+        if install.manifest_path.exists() {
+            println!("{path} already exists; leaving the install to Steam.");
+            return None;
+        }
+        Some(install)
+    }
+
+    /// Write the appmanifest Steam keeps for a fully installed app. A failure is reported but
+    /// does not fail the download, which is complete by now.
+    fn write_app_manifest(
+        &self,
+        app_id: u32,
+        branch: &str,
+        install: &appmanifest::LibraryInstall,
+        committed: &[DepotSummary],
+        shared_depots: Vec<(u32, u32)>,
+        language: String,
+    ) {
+        let depots_section = self.app_section(app_id, "depots");
+        let dlc_app_id = |depot_id: u32| {
+            depots_section
+                .and_then(|d| d.get(&depot_id.to_string()).get("dlcappid").as_u32())
+                .filter(|&id| id != 0)
+        };
+        let manifest = appmanifest::AppManifest {
+            app_id,
+            name: self.app_name(app_id),
+            install_dir: install.folder.clone(),
+            build_id: self.build_number(app_id, branch),
+            last_owner: self.steam.steamid(),
+            last_updated: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+            size_on_disk: committed.iter().map(|d| d.size_on_disk).sum(),
+            depots: committed
+                .iter()
+                .map(|d| appmanifest::InstalledDepot {
+                    depot_id: d.depot_id,
+                    manifest_id: d.manifest_id,
+                    size: d.size,
+                    dlc_app_id: dlc_app_id(d.depot_id),
+                })
+                .collect(),
+            install_scripts: committed
+                .iter()
+                .filter_map(|d| Some((d.depot_id, d.install_script.clone()?)))
+                .collect(),
+            shared_depots,
+            language,
+            beta_key: (!branch.eq_ignore_ascii_case(DEFAULT_BRANCH)).then(|| branch.to_string()),
+        };
+        let path = install.manifest_path.display();
+        match manifest.write_new(&install.manifest_path) {
+            Ok(true) => println!("Wrote {path}. Restart Steam to see the app as installed."),
+            Ok(false) => println!("{path} already exists; leaving the install to Steam."),
+            Err(e) => println!("Failed to write {path}: {e}"),
         }
     }
 
@@ -1346,10 +1476,15 @@ impl<'a> ContentDownloader<'a> {
         Ok(())
     }
 
-    async fn download_steam3(&mut self, app_id: u32, depots: Vec<DepotDownloadInfo>) -> Result<()> {
+    /// Download `depots` and commit them to depot.config, returning what each one installed.
+    async fn download_steam3(
+        &mut self,
+        app_id: u32,
+        depots: Vec<DepotDownloadInfo>,
+    ) -> Result<Vec<DepotSummary>> {
         if depots.is_empty() {
             println!("Total downloaded: 0 bytes (0 bytes uncompressed) from 0 depots");
-            return Ok(());
+            return Ok(Vec::new());
         }
         let config_root = self.config_root();
         fs::create_dir_all(config_root.join(CONFIG_DIR))?;
@@ -1442,6 +1577,9 @@ impl<'a> ContentDownloader<'a> {
             base_manifest: u64,
             /// Files an interrupted run may have written, when this run resumes it.
             resumed_writes: Option<HashSet<String>>,
+            /// Total size of the manifest's files, before any file filter.
+            full_size: u64,
+            install_script: Option<String>,
         }
 
         let mut prepared = Vec::with_capacity(depots.len());
@@ -1464,6 +1602,12 @@ impl<'a> ContentDownloader<'a> {
                 continue;
             }
             let mut manifest = pair.current;
+            let full_size = manifest.files.iter().map(|f| f.size).sum();
+            let install_script = manifest
+                .files
+                .iter()
+                .find(|f| f.flags & manifest_flags::INSTALL_SCRIPT != 0 && !f.is_dir())
+                .map(|f| f.name.replace('/', "\\"));
             if let Some(ff) = self.cfg.file_filter.as_ref() {
                 manifest.files.retain(|f| ff.matches(&f.name));
             }
@@ -1474,10 +1618,12 @@ impl<'a> ContentDownloader<'a> {
                 unchanged: pair.unchanged,
                 base_manifest,
                 resumed_writes,
+                full_size,
+                install_script,
             });
         }
         if self.cfg.manifest_only {
-            return Ok(());
+            return Ok(Vec::new());
         }
 
         let any_previous = prepared.iter().any(|p| p.previous.is_some());
@@ -1531,6 +1677,16 @@ impl<'a> ContentDownloader<'a> {
                 }
             }
         }
+        let summaries: Vec<DepotSummary> = prepared
+            .iter()
+            .map(|p| DepotSummary {
+                depot_id: p.info.depot_id,
+                manifest_id: p.info.manifest_id,
+                size: p.full_size,
+                size_on_disk: p.manifest.files.iter().map(|f| f.size).sum(),
+                install_script: p.install_script.clone(),
+            })
+            .collect();
 
         let cpu = rayon::ThreadPoolBuilder::new()
             .num_threads(self.cfg.engine.cpu_threads.max(1))
@@ -1743,7 +1899,7 @@ impl<'a> ContentDownloader<'a> {
             "Total downloaded: {total_c} bytes ({total_u} bytes uncompressed) from {} depots",
             commits.len()
         );
-        Ok(())
+        Ok(summaries)
     }
 }
 

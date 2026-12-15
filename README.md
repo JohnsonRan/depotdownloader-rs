@@ -72,6 +72,13 @@ depotdownloader -app 730 -dir ./cs2 -check-updates -languages-only -language sch
   `.DepotDownloader/resume.config` and rechecks only the files it changes or wrote;
   an interrupted first download rechecks every file already on disk. Use `-validate`
   to recheck files even if the installed manifest has not changed.
+- **Steam libraries:** when `-dir` is `<library>/steamapps/common/<folder>`, a signed-in
+  `-app` download with the default depot selection also writes
+  `<library>/steamapps/appmanifest_<appid>.acf`, so Steam treats the app as installed
+  after a restart instead of scanning every file. Shared redistributables (`sharedinstall`
+  depots) are left to Steam, which installs them under Steamworks Shared. An existing
+  appmanifest is never replaced, and `-depot`, file lists, `-all-*`, `-languages-only`,
+  `-lowviolence` or another `-os`/`-osarch` skip the file.
 - **File lists:** one path or `regex:` pattern per line, matched case-insensitively
   against paths with `/` separators. Use UTF-8 or BOM-marked UTF-16. Patterns use
   [Rust regex syntax](https://docs.rs/regex/latest/regex/#syntax), not .NET syntax.
