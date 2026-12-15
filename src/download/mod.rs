@@ -1268,13 +1268,14 @@ impl<'a> ContentDownloader<'a> {
             }
             other => other?,
         };
-        if let Some(library) = library
+        if let Some((library, depot_cache)) = library
             && !committed.is_empty()
         {
             self.write_app_manifest(
                 app_id,
                 branch,
                 &library,
+                &depot_cache,
                 &committed,
                 shared_depots,
                 library_language,
@@ -1292,7 +1293,7 @@ impl<'a> ContentDownloader<'a> {
         os: Option<&str>,
         arch: Option<&str>,
         low_violence: bool,
-    ) -> Option<appmanifest::LibraryInstall> {
+    ) -> Option<(appmanifest::LibraryInstall, PathBuf)> {
         if self.cfg.manifest_only {
             return None;
         }
@@ -1328,7 +1329,11 @@ impl<'a> ContentDownloader<'a> {
                 install.folder, install.folder
             );
         }
-        Some(install)
+        let Some(root) = appmanifest::steam_root() else {
+            println!("Not writing {path}: the Steam client's directory was not found.");
+            return None;
+        };
+        Some((install, root.join("depotcache")))
     }
 
     /// The folder appinfo names for `app_id` under `steamapps/common`.
@@ -1350,17 +1355,43 @@ impl<'a> ContentDownloader<'a> {
         }
     }
 
-    /// Write the appmanifest Steam keeps for a fully installed app. A failure is reported but
-    /// does not fail the download, which is complete by now.
+    /// Write the appmanifest Steam keeps for a fully installed app, after the depot manifests
+    /// it refers to. A failure is reported but does not fail the download, which is complete.
+    #[allow(clippy::too_many_arguments)]
     fn write_app_manifest(
         &self,
         app_id: u32,
         branch: &str,
         install: &appmanifest::LibraryInstall,
+        depot_cache: &Path,
         committed: &[DepotSummary],
         shared_depots: Vec<(u32, u32)>,
         language: String,
     ) {
+        let path = install.manifest_path.display();
+        // Steam reads an installed depot's files from its depotcache. Without them it reports
+        // the files missing and, on uninstall, deletes the whole folder, so the appmanifest is
+        // written only once every manifest is in place.
+        let Some(config_dir) = self.cfg.install_dir.as_deref().map(|d| d.join(CONFIG_DIR)) else {
+            return;
+        };
+        for d in committed {
+            let placed = DepotManifest::load_from_dir(&config_dir, d.depot_id, d.manifest_id)
+                .and_then(|m| {
+                    m.ok_or_else(|| {
+                        Error::other(format!(
+                            "manifest {} of depot {} is not cached",
+                            d.manifest_id, d.depot_id
+                        ))
+                    })
+                })
+                .and_then(|m| appmanifest::install_depot_manifest(depot_cache, &m));
+            if let Err(e) = placed {
+                println!("Not writing {path}: {e}");
+                return;
+            }
+        }
+
         let depots_section = self.app_section(app_id, "depots");
         let dlc_app_id = |depot_id: u32| {
             depots_section
@@ -1394,7 +1425,6 @@ impl<'a> ContentDownloader<'a> {
             language,
             beta_key: (!branch.eq_ignore_ascii_case(DEFAULT_BRANCH)).then(|| branch.to_string()),
         };
-        let path = install.manifest_path.display();
         match manifest.write_new(&install.manifest_path) {
             Ok(true) => println!("Wrote {path}. Restart Steam to see the app as installed."),
             Ok(false) => println!("{path} already exists; leaving the install to Steam."),

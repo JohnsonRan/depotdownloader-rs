@@ -1,12 +1,81 @@
 //! Steam's `steamapps/appmanifest_<appid>.acf`. The Steam client treats an app as installed only
 //! when one exists, so a download into a Steam library writes it; otherwise Steam would scan
-//! every file before letting the user play.
+//! every file before letting the user play. Steam also needs each installed depot's manifest in
+//! its `depotcache`: without them it reports the files missing and, on uninstall, deletes the
+//! whole folder.
 
 use std::fmt::Display;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+use crate::depot::manifest::DepotManifest;
 use crate::error::Result;
+
+/// The Steam client's install directory, which holds the `depotcache` shared by all libraries.
+pub fn steam_root() -> Option<PathBuf> {
+    steam_root_candidates()
+        .into_iter()
+        .find(|p| p.join("steamapps").is_dir())
+}
+
+#[cfg(windows)]
+fn steam_root_candidates() -> Vec<PathBuf> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let key = wide(r"Software\Valve\Steam");
+    let value = wide("SteamPath");
+    let mut buf = vec![0u16; 1024];
+    let mut len = (buf.len() * 2) as u32;
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    if rc != ERROR_SUCCESS {
+        return Vec::new();
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    vec![PathBuf::from(String::from_utf16_lossy(&buf[..end]))]
+}
+
+#[cfg(not(windows))]
+fn steam_root_candidates() -> Vec<PathBuf> {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return Vec::new();
+    };
+    vec![
+        home.join(".steam").join("steam"),
+        home.join(".local").join("share").join("Steam"),
+        home.join("Library")
+            .join("Application Support")
+            .join("Steam"),
+    ]
+}
+
+/// Put `manifest` in Steam's `depotcache`, where Steam reads an installed depot's file list.
+/// Without it Steam reports the app's files as missing. An existing copy is left alone.
+pub fn install_depot_manifest(depot_cache: &Path, manifest: &DepotManifest) -> Result<()> {
+    let path = depot_cache.join(format!(
+        "{}_{}.manifest",
+        manifest.depot_id, manifest.manifest_id
+    ));
+    if path.exists() {
+        return Ok(());
+    }
+    fs::create_dir_all(depot_cache)?;
+    let tmp = path.with_extension("manifest.tmp");
+    fs::write(&tmp, manifest.serialize())?;
+    fs::rename(&tmp, &path)?;
+    Ok(())
+}
 
 /// An install directory laid out as `<library>/steamapps/common/<folder>`.
 #[derive(Debug, PartialEq, Eq)]
@@ -343,6 +412,28 @@ mod tests {
         ] {
             assert_eq!(library_app_dir(&common, bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn depot_manifest_lands_in_depotcache_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("depotcache");
+        let manifest = DepotManifest {
+            depot_id: 394361,
+            manifest_id: 1793113866903817206,
+            creation_time: 1_700_000_000,
+            filenames_encrypted: false,
+            total_uncompressed: 0,
+            total_compressed: 0,
+            encrypted_crc: 0,
+            files: Vec::new(),
+        };
+        install_depot_manifest(&cache, &manifest).unwrap();
+        let path = cache.join("394361_1793113866903817206.manifest");
+        assert_eq!(fs::read(&path).unwrap(), manifest.serialize());
+        fs::write(&path, b"steam's own").unwrap();
+        install_depot_manifest(&cache, &manifest).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"steam's own");
     }
 
     #[test]
