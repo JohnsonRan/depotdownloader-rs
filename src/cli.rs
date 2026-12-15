@@ -291,7 +291,7 @@ pub fn print_usage() {
     );
     println!();
     println!(
-        "  -dir <installdir>        - the directory in which to place downloaded files. Under <library>/steamapps/common/, also writes Steam's appmanifest."
+        "  -dir <installdir>        - the directory in which to place downloaded files. <library>/steamapps/common uses the app's Steam folder there; under it, also writes Steam's appmanifest."
     );
     println!(
         "  -filelist <file.txt>     - the name of a local file that contains a list of files to download (from the manifest)."

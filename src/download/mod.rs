@@ -1066,6 +1066,7 @@ impl<'a> ContentDownloader<'a> {
                 "Unable to retrieve AppInfo for app {app_id}."
             )));
         }
+        self.use_library_app_dir(app_id);
 
         let language = language.unwrap_or_else(|| {
             language::default_language(
@@ -1186,6 +1187,9 @@ impl<'a> ContentDownloader<'a> {
                     self.app_name(app_id)
                 )));
             }
+        }
+        if !is_ugc {
+            self.use_library_app_dir(app_id);
         }
 
         if is_ugc {
@@ -1315,7 +1319,35 @@ impl<'a> ContentDownloader<'a> {
             println!("{path} already exists; leaving the install to Steam.");
             return None;
         }
+        if let Some(expected) = self.steam_installdir(app_id)
+            && !expected.eq_ignore_ascii_case(&install.folder)
+        {
+            println!(
+                "Warning: Steam names this app's folder '{expected}', but the files go to '{}'. \
+                 The appmanifest points Steam at '{}'.",
+                install.folder, install.folder
+            );
+        }
         Some(install)
+    }
+
+    /// The folder appinfo names for `app_id` under `steamapps/common`.
+    fn steam_installdir(&self, app_id: u32) -> Option<&str> {
+        self.app_section(app_id, "config")
+            .and_then(|c| c.get("installdir").as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// `-dir <library>/steamapps/common` installs into the app's own folder there, as Steam does.
+    fn use_library_app_dir(&mut self, app_id: u32) {
+        let Some(dir) = self.cfg.install_dir.as_deref() else {
+            return;
+        };
+        if let Some(app_dir) = appmanifest::library_app_dir(dir, self.steam_installdir(app_id)) {
+            println!("Using install directory: '{}'.", app_dir.display());
+            self.cfg.install_dir = Some(app_dir);
+        }
     }
 
     /// Write the appmanifest Steam keeps for a fully installed app. A failure is reported but

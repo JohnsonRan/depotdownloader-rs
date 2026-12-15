@@ -72,8 +72,11 @@ depotdownloader -app 730 -dir ./cs2 -check-updates -languages-only -language sch
   `.DepotDownloader/resume.config` and rechecks only the files it changes or wrote;
   an interrupted first download rechecks every file already on disk. Use `-validate`
   to recheck files even if the installed manifest has not changed.
-- **Steam libraries:** when `-dir` is `<library>/steamapps/common/<folder>`, a signed-in
-  `-app` download with the default depot selection also writes
+- **Steam libraries:** `-dir <library>/steamapps/common` installs into the folder Steam
+  itself uses for the app, so Steam finds the files under the name it expects; another
+  folder name works but prints a warning. When `-dir` is
+  `<library>/steamapps/common/<folder>`, a signed-in `-app` download with the default
+  depot selection also writes
   `<library>/steamapps/appmanifest_<appid>.acf`, so Steam treats the app as installed
   after a restart instead of scanning every file. Shared redistributables (`sharedinstall`
   depots) are left to Steam, which installs them under Steamworks Shared. An existing

@@ -4,7 +4,7 @@
 
 use std::fmt::Display;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::error::Result;
 
@@ -22,17 +22,37 @@ impl LibraryInstall {
         let dir = std::path::absolute(install_dir).ok()?;
         let folder = dir.file_name()?.to_str()?.to_string();
         let common = dir.parent()?;
-        let steamapps = common.parent()?;
-        let named = |p: &Path, name: &str| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.eq_ignore_ascii_case(name))
-        };
-        (named(common, "common") && named(steamapps, "steamapps")).then(|| LibraryInstall {
-            manifest_path: steamapps.join(format!("appmanifest_{app_id}.acf")),
+        if !is_library_common(common) {
+            return None;
+        }
+        Some(LibraryInstall {
+            manifest_path: common.parent()?.join(format!("appmanifest_{app_id}.acf")),
             folder,
         })
     }
+}
+
+/// Whether `dir` is a library's `steamapps/common` directory.
+fn is_library_common(dir: &Path) -> bool {
+    let named = |p: Option<&Path>, name: &str| {
+        p.and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(name))
+    };
+    named(Some(dir), "common") && named(dir.parent(), "steamapps")
+}
+
+/// The app folder Steam would use when `dir` is a library's `steamapps/common` directory:
+/// `dir/<installdir>`. `installdir` must be a single folder name.
+pub fn library_app_dir(dir: &Path, installdir: Option<&str>) -> Option<PathBuf> {
+    let name = installdir?.trim();
+    let mut parts = Path::new(name).components();
+    let single = matches!(
+        (parts.next(), parts.next()),
+        (Some(Component::Normal(_)), None)
+    );
+    let dir = std::path::absolute(dir).ok()?;
+    (single && is_library_common(&dir)).then(|| dir.join(name))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -298,6 +318,31 @@ mod tests {
             LibraryInstall::find(&root.join("common").join("Game"), 10),
             None
         );
+    }
+
+    #[test]
+    fn library_common_dir_gets_the_apps_own_folder() {
+        let common = std::env::temp_dir()
+            .join("lib")
+            .join("steamapps")
+            .join("common");
+        let game = Some("Divinity Original Sin 2");
+        assert_eq!(
+            library_app_dir(&common, game),
+            Some(common.join("Divinity Original Sin 2"))
+        );
+        assert_eq!(library_app_dir(&common.join("Other"), game), None);
+        assert_eq!(library_app_dir(&std::env::temp_dir(), game), None);
+        for bad in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("a/b"),
+            Some(".."),
+            Some("/abs"),
+        ] {
+            assert_eq!(library_app_dir(&common, bad), None, "{bad:?}");
+        }
     }
 
     #[test]
